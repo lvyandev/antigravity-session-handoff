@@ -1,0 +1,11 @@
+{
+  "session-handoff-reminder": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/handoff-hook.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

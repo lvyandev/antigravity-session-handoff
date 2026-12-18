@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "handoff": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/handoff-mcp.mjs"
+      ],
+      "env": {
+        "SESSION_HANDOFF_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

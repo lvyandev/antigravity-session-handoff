@@ -1,0 +1,21 @@
+{
+  "name": "session-handoff",
+  "displayName": "Session Handoff",
+  "version": "1.2.2",
+  "description": "监控会话上下文占用、步数与估算费用，到达阈值自动提醒并在你确认后整理交接摘要、归档并开启同项目新对话。",
+  "author": {
+    "name": "lvyandev",
+    "url": "https://github.com/lvyandev"
+  },
+  "homepage": "https://github.com/lvyandev/antigravity-session-handoff",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lvyandev/antigravity-session-handoff.git"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "查看当前会话的阶段交接状态与触发阈值",
+    "整理当前工作进度并交接开启新对话",
+    "调整阶段交接的上下文百分比、步数或费用提醒阈值"
+  ]
+}
