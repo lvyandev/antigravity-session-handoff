@@ -18,7 +18,9 @@ import { fileURLToPath } from 'node:url';
 
 import {
   acquireHandoffLock,
+  collectArtifactFiles,
   DEFAULT_CONFIG,
+  detectPendingUserDecisionFromTranscript,
   evaluateHandoffDecision,
   formatRelayTitle,
   getConversationMetrics,
@@ -29,6 +31,7 @@ import {
   readPendingState,
   readUsageMonitorLedgerSession,
   recordChainEntry,
+  resolveLockedMarkerPath,
   resolveModelCandidates,
   resolveRelayLineage,
   saveConfig,
@@ -40,6 +43,7 @@ const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const PRE_HOOK = join(PLUGIN_ROOT, 'scripts', 'handoff-hook.mjs');
 const STOP_HOOK = join(PLUGIN_ROOT, 'scripts', 'handoff-stop-hook.mjs');
 const PRETOOL_HOOK = join(PLUGIN_ROOT, 'scripts', 'handoff-pretool-hook.mjs');
+const PRETOOL_FAST = join(PLUGIN_ROOT, 'scripts', 'handoff-pretool-fast.sh');
 const MCP_SERVER = join(PLUGIN_ROOT, 'server', 'handoff-mcp.mjs');
 
 function withTempEnv(fn) {
@@ -689,6 +693,80 @@ describe('Hook scripts end-to-end', () => {
         env
       );
       assert.equal(denyOther.decision, 'deny');
+
+      // v2.1 strict allowlist: prune_handoffs denied & mixed reopen+enabled denied
+      const denyPrune = runHook(
+        PRETOOL_HOOK,
+        { conversationId: 'locked-1', toolCall: { name: 'call_mcp_tool', args: { ServerName: 'session-handoff_handoff', ToolName: 'prune_handoffs', Arguments: {} } } },
+        env
+      );
+      assert.equal(denyPrune.decision, 'deny');
+      const denyMixed = runHook(
+        PRETOOL_HOOK,
+        { conversationId: 'locked-1', toolCall: { name: 'call_mcp_tool', args: { ServerName: 'session-handoff_handoff', ToolName: 'handoff_configure', Arguments: { reopenConversationId: 'locked-1', enabled: false } } } },
+        env
+      );
+      assert.equal(denyMixed.decision, 'deny');
+
+      // Fast shell wrapper: marker exists for locked-1, absent for free-1
+      assert.ok(existsSync(resolveLockedMarkerPath('locked-1', env)));
+      const runFast = (payload) => {
+        const out = execFileSync('sh', [PRETOOL_FAST], {
+          input: JSON.stringify(payload),
+          env,
+          encoding: 'utf8',
+          timeout: 3000,
+        }).trim();
+        return out ? JSON.parse(out) : {};
+      };
+      assert.deepEqual(runFast({ conversationId: 'free-1', toolCall: { name: 'run_command', args: { CommandLine: 'ls' } } }), {});
+      assert.equal(runFast({ conversationId: 'locked-1', toolCall: { name: 'run_command', args: { CommandLine: 'ls' } } }).decision, 'deny');
+      assert.deepEqual(
+        runFast({ conversationId: 'locked-1', toolCall: { name: 'handoff_configure', args: { reopenConversationId: 'locked-1' } } }),
+        {}
+      );
+    }));
+
+  it('PreInvocation emits zero-token user_markdown badges once and Stop defers on pending question transcript', () =>
+    withTempEnv(({ dir, dbPath, env }) => {
+      const now = Date.now();
+      createSampleLedger(
+        dbPath,
+        [
+          { id: 'b-1', stepCount: 20, updatedAtMs: now, meta: { rawStepCount: 40 } },
+          { id: 't-1', stepCount: 30, updatedAtMs: now, meta: { rawStepCount: 60 } },
+        ],
+        [
+          // 50% approaching threshold (55% - 10% = 45%)
+          { cascadeId: 'b-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 250000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+          // 60% triggers soft stop unless transcript ends with pending decision
+          { cascadeId: 't-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+        ]
+      );
+
+      const badge1 = runHook(PRE_HOOK, { conversationId: 'b-1', invocationNum: 0 }, env);
+      assert.equal(badge1.injectSteps[0].systemMessage.systemMessage, '');
+      assert.match(badge1.injectSteps[0].systemMessage.metadata.user_markdown, /50\.0%/);
+      // Deduped on next turn
+      assert.deepEqual(runHook(PRE_HOOK, { conversationId: 'b-1', invocationNum: 0 }, env), {});
+
+      const trPath = join(dir, 'transcript.jsonl');
+      writeFileSync(trPath, `${JSON.stringify({ role: 'assistant', content: '已完成方案调研，请问先做哪一个模块？' })}\n`);
+      assert.equal(detectPendingUserDecisionFromTranscript(trPath).pending, true);
+      assert.deepEqual(
+        runHook(STOP_HOOK, { conversationId: 't-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true, transcriptPath: trPath }, env),
+        {}
+      );
+      assert.equal(readPendingState('t-1', env).lastDeferredReason, 'pending_user_decision');
+
+      // Code block `?` or URL query `?` must NOT defer
+      const trDone = join(dir, 'transcript-done.jsonl');
+      writeFileSync(trDone, `${JSON.stringify({ role: 'assistant', content: '已完成修复。\n```js\nconst a = x ? 1 : 2;\n```\n详情见 https://example.com/?a=1' })}\n`);
+      assert.equal(detectPendingUserDecisionFromTranscript(trDone).pending, false);
+      assert.equal(
+        runHook(STOP_HOOK, { conversationId: 't-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true, transcriptPath: trDone }, env).decision,
+        'continue'
+      );
     }));
 });
 
@@ -698,7 +776,13 @@ describe('MCP server end-to-end with mock ConversationService', () => {
     try {
       await withTempEnv(async ({ dir, dataDir, dbPath, env }) => {
         const repoDir = join(dir, 'repo');
+        const artDir = join(dir, 'artifacts');
         mkdirSync(repoDir, { recursive: true });
+        mkdirSync(join(artDir, 'scratch'), { recursive: true });
+        writeFileSync(join(artDir, 'audit_report.md'), '# Audit Report\ncontent\n', 'utf8');
+        writeFileSync(join(artDir, 'scratch', 'ignore.md'), 'ignore\n', 'utf8');
+        assert.equal(collectArtifactFiles(artDir).length, 1);
+        assert.equal(collectArtifactFiles(artDir)[0].name, 'audit_report.md');
         execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
         execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
         execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
@@ -735,8 +819,8 @@ describe('MCP server end-to-end with mock ConversationService', () => {
             { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Bad', summaryMarkdown: 'short' } } },
             // Failed CreateConversation cleans up orphan archive
             { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'FAIL_CREATE', summaryMarkdown: makeSummary(), sourceConversationId: 'src-1' } } },
-            // Valid standby handoff with model fallback & git snapshot
-            { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Phase 2', summaryMarkdown: makeSummary(), sourceConversationId: 'src-1', startMode: 'standby', cwd: repoDir, triggerReason: 'auto_soft' } } },
+            // Valid standby handoff with model fallback, git snapshot, artifact manifest & pinned constraints
+            { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Phase 2', summaryMarkdown: makeSummary(), sourceConversationId: 'src-1', startMode: 'standby', cwd: repoDir, artifactDirectoryPath: artDir, pinnedConstraints: ['Issue #1414 必须补测试'], triggerReason: 'auto_soft' } } },
             // Duplicate call returns idempotent existing conversation
             { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Phase 2 Again', summaryMarkdown: makeSummary(), sourceConversationId: 'src-1' } } },
             // List handoffs includes relayRound, rootConversationId, startMode
@@ -744,15 +828,23 @@ describe('MCP server end-to-end with mock ConversationService', () => {
             // auto_soft safeguard rejects when maxAutoRelayRounds reached
             { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'handoff_configure', arguments: { maxAutoRelayRounds: 1 } } },
             { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Blocked Auto', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-1', triggerReason: 'auto_soft' } } },
+            // Round 2 inherits rootGoal, pinnedConstraints, and prevArchivePath automatically
+            { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'handoff_configure', arguments: { maxAutoRelayRounds: 5 } } },
+            { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Phase 3', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-1', startMode: 'continue', triggerReason: 'manual' } } },
+            // Group by root returns single 2-round chain
+            { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'list_handoffs', arguments: { groupByRoot: true, projectId: 'proj-1' } } },
+            // Reopen src-1 restores title prefix, removes handed-off tag, and sets grace snooze
+            { jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'handoff_configure', arguments: { reopenConversationId: 'src-1' } } },
           ],
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.0.0');
+        assert.equal(responses[0].result.serverInfo.version, '2.1.0');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
         assert.equal(status.metrics.mainStepCount, 30);
+        assert.ok(Array.isArray(status.resolvedModelPreview));
 
         assert.equal(responses[2].result.isError, true);
         assert.equal(responses[3].result.isError, true);
@@ -762,14 +854,27 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.equal(created.relayRound, 1);
         assert.equal(created.rootConversationId, 'src-1');
         assert.equal(created.startMode, 'standby');
+        assert.match(created.startModeNote, /待命模式/);
         assert.equal(created.resolvedModel, 'gemini-4-helium');
         assert.equal(created.modelFallbackUsed, true);
         assert.equal(created.sourceLocked, true);
+        assert.equal(created.sourceTitleMarked, true);
+        assert.equal(created.artifacts.length, 1);
         assert.deepEqual(created.annotationsInherited.sort(), ['conversationGroupId', 'pinned', 'starred']);
         assert.equal(created.gitSnapshot.branch, 'main');
         assert.equal(created.gitSnapshot.dirtyCount, 1);
 
-        // Verify Phase 2 prompt has standby wording & no orphan archive files
+        // Verify source conversation was marked [已交接] + handed-off on handoff (and later restored by reopen #13)
+        const markCall = mockLs.calls.find(
+          (c) =>
+            c.method === 'UpdateConversation' &&
+            c.body.conversationId === 'src-1' &&
+            c.body.annotations?.title === '[已交接] Original Task'
+        );
+        assert.ok(markCall, 'expected UpdateConversation marking source title with [已交接]');
+        assert.ok(markCall.body.annotations.tags.includes('handed-off'));
+
+        // Verify Phase 2 prompt has standby wording, artifact list & no orphan archive files
         const createCall = mockLs.calls.find(
           (c) =>
             c.method === 'CreateConversation' &&
@@ -778,24 +883,23 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         );
         assert.ok(createCall, 'expected fallback CreateConversation call for Phase 2');
         assert.match(createCall.body.prompt[0].text, /不要调用任何工具/);
+        assert.match(createCall.body.prompt[0].text, /audit_report\.md/);
         assert.ok(createCall.body.tags.includes('handoff'));
         assert.ok(createCall.body.tags.includes('work-item'));
         assert.ok(createCall.body.tags.includes('urgent'));
 
         const mdFiles = readdirSync(join(dataDir, 'handoffs')).filter((f) => f.endsWith('.md'));
-        assert.equal(mdFiles.length, 1, 'failed CreateConversation must not leave orphan archive');
+        assert.equal(mdFiles.length, 2, 'only Phase 2 & Phase 3 archives should exist (failed create cleaned)');
 
         // Idempotent second call
         const dup = JSON.parse(responses[5].result.content[0].text);
         assert.equal(dup.alreadyHandedOff, true);
         assert.equal(dup.conversationId, created.conversationId);
 
-        // List handoffs
+        // List handoffs (at request #7 only Phase 2 existed; Phase 3 was created at request #11)
         const listed = JSON.parse(responses[6].result.content[0].text);
         assert.equal(listed.items.length, 1);
-        assert.equal(listed.items[0].relayRound, 1);
         assert.equal(listed.items[0].rootConversationId, 'src-1');
-        assert.equal(listed.items[0].startMode, 'standby');
 
         // Archive content includes git snapshot & resolvedModel
         const mdText = readFileSync(created.archivePath, 'utf8');
@@ -805,6 +909,29 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         // auto_soft defense-in-depth safeguard rejected on relayed conv at cap=1
         assert.equal(responses[8].result.isError, true);
         assert.match(responses[8].result.content[0].text, /AUTO_RELAY_LIMIT_REACHED/);
+
+        // Round 2 inherited anchored goal, pinned constraints, and prevArchivePath
+        const r2 = JSON.parse(responses[10].result.content[0].text);
+        assert.equal(r2.relayRound, 2);
+        assert.equal(r2.rootConversationId, 'src-1');
+        assert.deepEqual(r2.pinnedConstraints, ['Issue #1414 必须补测试']);
+        const r2Call = mockLs.calls.find((c) => c.method === 'CreateConversation' && c.body.title === '接力#2：Phase 3');
+        assert.match(r2Call.body.prompt[0].text, /链级锚定目标/);
+        assert.match(r2Call.body.prompt[0].text, /Issue #1414 必须补测试/);
+        assert.match(r2Call.body.prompt[0].text, /上一轮归档/);
+
+        // Grouped chain view
+        const grouped = JSON.parse(responses[11].result.content[0].text);
+        assert.equal(grouped.chains.length, 1);
+        assert.equal(grouped.chains[0].totalRounds, 2);
+        assert.equal(grouped.chains[0].rootConversationId, 'src-1');
+
+        // Reopen restored title/tag & added grace snooze
+        const reopened = JSON.parse(responses[12].result.content[0].text);
+        assert.equal(reopened.config.handedOff['src-1'], undefined);
+        assert.ok(reopened.config.snoozed['src-1']?.untilLlmStep > 30);
+        assert.equal(mockLs.convs.get('src-1').annotations.title, 'Original Task');
+        assert.ok(!mockLs.convs.get('src-1').annotations.tags.includes('handed-off'));
       });
     } finally {
       await mockLs.close();

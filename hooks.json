@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node --no-warnings ./scripts/handoff-pretool-hook.mjs",
+            "command": "sh ./scripts/handoff-pretool-fast.sh",
             "timeout": 3
           }
         ]

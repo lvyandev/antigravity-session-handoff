@@ -1,8 +1,8 @@
 {
   "name": "session-handoff",
   "displayName": "Session Handoff",
-  "version": "2.0.0",
-  "description": "直读 usage-monitor 主会话 SQLite 账本（去子代理污染），在 Stop 收口时默认自动接力或按需弹窗确认，支持阶梯危险线、模型/分组继承、PreToolUse 硬锁与接力链持久化。",
+  "version": "2.1.0",
+  "description": "直读 usage-monitor 主会话 SQLite 账本（去子代理污染），Stop 收口默认自动接力（含零 token transcript 延后），极速 PreToolUse 硬锁、阶梯危险线、零 token UI 徽章、链级锚定目标、Artifact 附录与模型/分组/已交接标记继承。",
   "author": {
     "name": "lvyandev",
     "url": "https://github.com/lvyandev"

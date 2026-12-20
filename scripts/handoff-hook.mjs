@@ -15,12 +15,16 @@ async function readStdinAsync() {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function emit(systemMessage) {
-  process.stdout.write(
-    systemMessage
-      ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage } }] })
-      : '{}'
-  );
+function emit(systemMessage = '', userMarkdown = '') {
+  if (!systemMessage && !userMarkdown) {
+    process.stdout.write('{}');
+    return;
+  }
+  const msgObj = { systemMessage: systemMessage || '' };
+  if (userMarkdown) {
+    msgObj.metadata = { user_markdown: userMarkdown };
+  }
+  process.stdout.write(JSON.stringify({ injectSteps: [{ systemMessage: msgObj }] }));
 }
 
 /** 已交接会话：极简锁定提示（配合 PreToolUse 硬锁） */
@@ -59,26 +63,33 @@ function buildCriticalMessage({ conversationId, decision, cwd }) {
 
 async function main() {
   const rawText = await readStdinAsync();
-  if (!rawText.trim()) return emit(null);
+  if (!rawText.trim()) return emit();
 
   let input;
   try {
     input = JSON.parse(rawText);
   } catch {
-    return emit(null);
+    return emit();
   }
 
   // 仅在每轮用户输入开始时运行（invocationNum === 0），避免同轮工具循环重复注入
-  if (Number(input?.invocationNum) !== 0) return emit(null);
+  if (Number(input?.invocationNum) !== 0) return emit();
 
   const conversationId = String(input?.conversationId || '').trim();
-  if (!conversationId) return emit(null);
+  if (!conversationId) return emit();
 
   const config = loadConfig();
+  const badgesEnabled = config.userBadgesEnabled !== false;
 
   // 交接锁优先于开关与模式
   const handed = config.handedOff?.[conversationId];
-  if (handed?.newConversationId) return emit(buildLockedMessage(conversationId, handed));
+  if (handed?.newConversationId) {
+    const t = handed.title || handed.newConversationId;
+    const badge = badgesEnabled
+      ? `> 🔒 **Session Handoff**：原对话已硬锁定，请前往 [${t}](conversation://${handed.newConversationId}) 继续。`
+      : '';
+    return emit(buildLockedMessage(conversationId, handed), badge);
+  }
 
   const state = readPendingState(conversationId);
   const rawModel = String(input?.modelName || '').trim();
@@ -99,18 +110,18 @@ async function main() {
 
   if (!config.enabled || config.handoffMode === 'off') {
     if (modelChanged) persistState({});
-    return emit(null);
+    return emit();
   }
 
   const snoozeInfo = config.snoozed?.[conversationId] || null;
   if (snoozeInfo?.muted === true) {
     if (modelChanged) persistState({});
-    return emit(null);
+    return emit();
   }
 
   const metrics = await getConversationMetrics(conversationId);
   if (metrics.isSubagent) {
-    return emit(null);
+    return emit();
   }
 
   const initialNumSteps = Number(input?.initialNumSteps ?? 0);
@@ -129,24 +140,62 @@ async function main() {
     phase: 'pre',
   });
 
+  // 零 token 用户可见徽章（模型完全不可见，仅在状态跃迁时渲染一次）
+  let userBadge = '';
+  let nextBadgeKey = String(state?.lastBadgeKey || '');
+  if (badgesEnabled) {
+    if (decision.compactionReset && metrics.usedPct !== null) {
+      nextBadgeKey = `compaction:${Math.floor(metrics.usedPct)}`;
+      userBadge = `> ♻️ **Session Handoff**：检测到上下文压缩回落（当前 **${metrics.usedPct.toFixed(1)}%**），已自动复位告警计数与阶梯状态。`;
+    } else if (decision.autoBlockedReason && config.handoffMode === 'auto') {
+      const bk = `blocked:${decision.autoBlockedReason}`;
+      if (state?.lastBadgeKey !== bk) {
+        nextBadgeKey = bk;
+        userBadge = `> ⏸️ **Session Handoff**：已达自动接力保护上限（\`${decision.autoBlockedReason}\`），软阈值将静默、危险线转人工确认。`;
+      }
+    } else if (
+      !decision.shouldTrigger &&
+      metrics.matched &&
+      metrics.usedPct !== null &&
+      metrics.usedPct >= Math.max(40, config.contextPctThreshold - 10) &&
+      metrics.usedPct < config.contextPctThreshold
+    ) {
+      const bk = `approaching:${config.contextPctThreshold}`;
+      if (state?.lastBadgeKey !== bk) {
+        nextBadgeKey = bk;
+        userBadge = `> 📊 **Session Handoff**：主会话上下文已达 **${metrics.usedPct.toFixed(1)}%**（软阈值 ${config.contextPctThreshold}%，模式 \`${config.handoffMode}\`）。`;
+      }
+    }
+  }
+
+  const badgeChanged = nextBadgeKey !== String(state?.lastBadgeKey || '');
+
   if (decision.compactionReset) {
     persistState({
       pendingCount: 0,
       criticalTiersFired: [],
       lastAlertContextPct: metrics.usedPct,
       autoBlockedReason: null,
+      lastDeferredReason: null,
+      ...(badgeChanged ? { lastBadgeKey: nextBadgeKey } : {}),
       ...(trajectorySteps > 0 ? { lastSeenTrajectorySteps: trajectorySteps } : {}),
     });
-    if (!decision.shouldTrigger) return emit(null);
+    if (!decision.shouldTrigger) return emit('', userBadge);
   }
 
   if (!decision.shouldTrigger) {
-    if (modelChanged || trajChanged) {
-      persistState(trajChanged ? { lastSeenTrajectorySteps: trajectorySteps } : {});
+    if (modelChanged || trajChanged || badgeChanged) {
+      persistState({
+        ...(trajChanged ? { lastSeenTrajectorySteps: trajectorySteps } : {}),
+        ...(badgeChanged ? { lastBadgeKey: nextBadgeKey } : {}),
+      });
     }
-    return emit(null);
+    return emit('', userBadge);
   }
 
+  const critBadge = badgesEnabled
+    ? `> 🚨 **Session Handoff**：${decision.reasons[0] || '突破危险线'}（${decision.triggerKind === 'auto_critical' ? '本轮原子步完成后自动接力' : '本轮原子步完成后询问确认'}）。`
+    : '';
   persistState({
     pendingCount: decision.nextPendingCount,
     criticalTiersFired: decision.nextCriticalTiersFired,
@@ -158,10 +207,11 @@ async function main() {
     lastTriggerMode: decision.triggerKind,
     autoBlockedReason: decision.autoBlockedReason,
     reasons: decision.reasons,
+    ...(critBadge ? { lastBadgeKey: `crit:${decision.crossedCriticalTier ?? 'delta'}` } : {}),
   });
 
   const cwd = String(input?.cwd || '').trim();
-  return emit(buildCriticalMessage({ conversationId, decision, cwd }));
+  return emit(buildCriticalMessage({ conversationId, decision, cwd }), critBadge);
 }
 
 main().catch(() => {

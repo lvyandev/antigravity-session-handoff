@@ -23,13 +23,19 @@ const READONLY_TOOLS = new Set([
   'update_focus',
   'handoff_status',
   'list_handoffs',
-  'prune_handoffs',
 ]);
 
 function normalizeHandoffToolName(toolName) {
   const clean = String(toolName || '').trim().toLowerCase();
   const idx = clean.lastIndexOf(':');
   return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function isStrictReopenArgs(args, conversationId) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+  const keys = Object.keys(args);
+  return keys.length === 1 && keys[0] === 'reopenConversationId' &&
+    String(args.reopenConversationId || '').trim() === conversationId;
 }
 
 function isAllowedWhileLocked(toolName, args, conversationId) {
@@ -47,21 +53,21 @@ function isAllowedWhileLocked(toolName, args, conversationId) {
     return action === 'list';
   }
   if (bare === 'handoff_configure') {
-    return String(args?.reopenConversationId || '').trim() === conversationId;
+    return isStrictReopenArgs(args, conversationId);
   }
 
-  // 解包 call_mcp_tool：仅放行 session-handoff 的只读工具与显式解锁本会话的 handoff_configure
+  // 解包 call_mcp_tool：仅放行 session-handoff 纯只读工具与「仅含 reopenConversationId」的解锁调用
   if (lower === 'call_mcp_tool') {
     const serverName = String(args?.ServerName || '').trim().toLowerCase();
     const innerTool = String(args?.ToolName || '').trim().toLowerCase();
     const innerArgs =
       args?.Arguments && typeof args.Arguments === 'object' ? args.Arguments : {};
     if (serverName === 'session-handoff_handoff' || serverName === 'handoff') {
-      if (innerTool === 'handoff_status' || innerTool === 'list_handoffs' || innerTool === 'prune_handoffs') {
+      if (innerTool === 'handoff_status' || innerTool === 'list_handoffs') {
         return true;
       }
       if (innerTool === 'handoff_configure') {
-        return String(innerArgs?.reopenConversationId || '').trim() === conversationId;
+        return isStrictReopenArgs(innerArgs, conversationId);
       }
     }
     return false;

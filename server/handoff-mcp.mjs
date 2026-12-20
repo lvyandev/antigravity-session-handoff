@@ -13,10 +13,13 @@ import { fileURLToPath } from 'node:url';
 import {
   acquireHandoffLock,
   callConversationService,
+  collectArtifactFiles,
   collectGitSnapshot,
   evaluateHandoffDecision,
+  extractRootGoalFromSummary,
   formatRelayTitle,
   getConversationMetrics,
+  HANDED_OFF_TITLE_PREFIX,
   loadChains,
   loadConfig,
   parseHandoffHeader,
@@ -29,6 +32,7 @@ import {
   resolvePendingState,
   resolveRelayLineage,
   saveConfig,
+  stripHandedOffPrefix,
   stripRelayPrefix,
 } from '../lib/common.mjs';
 
@@ -97,6 +101,14 @@ const TOOLS = [
         hardLockOnHandoff: {
           type: 'boolean',
           description: 'Enforce PreToolUse hard lock on handed-off source conversations (default true).',
+        },
+        userBadgesEnabled: {
+          type: 'boolean',
+          description: 'Render zero-token inline metadata.user_markdown status badges in PreInvocation (default true).',
+        },
+        markSourceTitle: {
+          type: 'boolean',
+          description: 'Prefix source conversation title with "[已交接] " and add "handed-off" tag after handoff (default true; reverted on reopen).',
         },
         contextPctThreshold: {
           type: 'number',
@@ -221,6 +233,19 @@ const TOOLS = [
           enum: ['manual', 'auto_soft', 'auto_critical', 'ask'],
           description: 'Optional trigger source metadata used for safeguard enforcement and auditing.',
         },
+        rootGoal: {
+          type: 'string',
+          description: 'Optional chain-level anchored goal persisted in chains.json across all relay rounds (auto-extracted from Section 1 on round #1 if omitted).',
+        },
+        pinnedConstraints: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional hard constraints/issue IDs persisted across all relay rounds to prevent context decay.',
+        },
+        artifactDirectoryPath: {
+          type: 'string',
+          description: 'Optional artifact directory path to attach top-level .md report links automatically.',
+        },
         projectId: {
           type: 'string',
           description: 'Explicit projectId override (optional; inherited from source conversation when omitted).',
@@ -256,13 +281,25 @@ const TOOLS = [
   },
   {
     name: 'list_handoffs',
-    description: 'List recent locally archived handoff summaries enriched with durable relay chain metadata.',
+    description: 'List recent locally archived handoff summaries enriched with durable relay chain metadata, optionally filtered or grouped by rootConversationId.',
     inputSchema: {
       type: 'object',
       properties: {
         limit: {
           type: 'integer',
-          description: 'Maximum number of recent handoffs to return (1-50, default 10).',
+          description: 'Maximum number of recent handoffs/chains to return (1-100, default 10).',
+        },
+        projectId: {
+          type: 'string',
+          description: 'Optional projectId filter.',
+        },
+        rootConversationId: {
+          type: 'string',
+          description: 'Optional rootConversationId filter to inspect a single relay chain.',
+        },
+        groupByRoot: {
+          type: 'boolean',
+          description: 'Group relay rounds by rootConversationId using chains.json (default false).',
         },
       },
       additionalProperties: false,
@@ -340,13 +377,54 @@ export function resolveSourceRelayRound(sourceConversationId, sourceTitle, confi
   return resolveRelayLineage(sourceConversationId, sourceTitle, config).sourceRelayRound;
 }
 
-function formatGitSnapshotSection(git) {
-  if (!git) return '';
-  return [
-    '## 环境快照（自动附带）',
-    `- **工作区**: \`${git.cwd}\``,
-    `- **Git**: 分支 \`${git.branch}\` · HEAD \`${git.head}\` · 变更 ${git.changedCount} 项（暂存 ${git.stagedCount} / 未暂存或未跟踪 ${git.dirtyCount}）`,
-  ].join('\n');
+function formatEnvSnapshotSection(git, artifacts) {
+  const lines = [];
+  if (git) {
+    lines.push(`- **工作区**: \`${git.cwd}\``);
+    lines.push(
+      `- **Git**: 分支 \`${git.branch}\` · HEAD \`${git.head}\` · 变更 ${git.changedCount} 项（暂存 ${git.stagedCount} / 未暂存或未跟踪 ${git.dirtyCount}）`
+    );
+  }
+  if (Array.isArray(artifacts) && artifacts.length > 0) {
+    lines.push('- **本会话产物（Artifact）**:');
+    for (const a of artifacts) {
+      lines.push(`  - \`${a.path}\` (${a.sizeBytes} B)`);
+    }
+  }
+  if (lines.length === 0) return '';
+  return ['## 环境快照（自动附带）', ...lines].join('\n');
+}
+
+function formatAnchoredGoalSection(rootGoal, pinnedConstraints, prevArchivePath) {
+  const lines = [];
+  if (rootGoal) lines.push(`- **原始目标**: ${rootGoal}`);
+  if (Array.isArray(pinnedConstraints) && pinnedConstraints.length > 0) {
+    lines.push('- **硬性约束（跨轮锁定）**:');
+    for (const c of pinnedConstraints) {
+      lines.push(`  - ${c}`);
+    }
+  }
+  if (prevArchivePath) {
+    lines.push(`- **上一轮归档**: \`${prevArchivePath}\``);
+  }
+  if (lines.length === 0) return '';
+  return ['## 链级锚定目标（跨轮透传，防衰减）', ...lines].join('\n');
+}
+
+function mergeConstraints(baseList, extraList) {
+  const out = [];
+  const seen = new Set();
+  for (const src of [baseList, extraList]) {
+    const arr = Array.isArray(src) ? src : [];
+    for (const raw of arr) {
+      const clean = String(raw || '').replace(/^\s*[-*•]\s*/, '').trim().slice(0, 240);
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= 12) return out;
+    }
+  }
+  return out;
 }
 
 async function createConversationWithModelFallback(createBodyBase, modelCandidates) {
@@ -440,8 +518,21 @@ async function createHandoffLocked({
       : config.inheritAnnotations !== false;
 
   const gitSnapshot = args.cwd ? collectGitSnapshot(args.cwd) : null;
-  const gitSection = formatGitSnapshotSection(gitSnapshot);
+  const artifacts = collectArtifactFiles(args.artifactDirectoryPath, sourceConversationId);
+  const envSection = formatEnvSnapshotSection(gitSnapshot, artifacts);
   const missingSections = detectMissingSections(summaryMarkdown);
+
+  // 链级锚定目标：首轮自动从第 1 节抽取，后续轮次自动透传防衰减
+  const rootGoal =
+    String(args.rootGoal || '').trim().slice(0, 320) ||
+    lineage.rootGoal ||
+    extractRootGoalFromSummary(summaryMarkdown);
+  const pinnedConstraints = mergeConstraints(lineage.pinnedConstraints, args.pinnedConstraints);
+  const prevArchivePath = lineage.prevArchivePath || '';
+  const anchoredSection =
+    relayRound >= 2 || args.rootGoal || (Array.isArray(args.pinnedConstraints) && args.pinnedConstraints.length > 0)
+      ? formatAnchoredGoalSection(rootGoal, pinnedConstraints, prevArchivePath)
+      : '';
 
   const state = sourceConversationId ? readPendingState(sourceConversationId) : {};
   const metrics = sourceConversationId ? await getConversationMetrics(sourceConversationId) : null;
@@ -495,7 +586,8 @@ async function createHandoffLocked({
       `- **归属项目**: ${meta.projectId || 'outside-of-project'}`,
       '',
       summaryMarkdown,
-      ...(gitSection ? ['', gitSection] : []),
+      ...(anchoredSection ? ['', anchoredSection] : []),
+      ...(envSection ? ['', envSection] : []),
       '',
     ].join('\n');
 
@@ -507,9 +599,12 @@ async function createHandoffLocked({
   }
   promptLines.push(`- **接力轮数**: #${relayRound}`);
   promptLines.push(`- **本地交接归档**: \`${archivePath}\``);
+  if (anchoredSection) {
+    promptLines.push('', anchoredSection);
+  }
   promptLines.push('', '---', '', summaryMarkdown);
-  if (gitSection) {
-    promptLines.push('', gitSection);
+  if (envSection) {
+    promptLines.push('', envSection);
   }
   promptLines.push('', '---', '');
   if (startMode === 'standby') {
@@ -583,7 +678,7 @@ async function createHandoffLocked({
   metaHeader.resolvedModel = resolvedModel;
   atomicWriteText(archivePath, renderArchive(metaHeader));
 
-  // 持久化独立接力链账本（markdown 归档被轮转清理后不断链）
+  // 持久化独立接力链账本（markdown 归档被轮转清理后不断链，同时透传链级锚定目标）
   const effectiveRoot = rootConversationId || newConversationId;
   try {
     recordChainEntry(newConversationId, {
@@ -592,7 +687,11 @@ async function createHandoffLocked({
       relayRound,
       title,
       archivePath,
+      prevArchivePath,
+      rootGoal,
+      pinnedConstraints,
       startMode,
+      projectId: projectId || null,
       createdAt,
     });
   } catch {
@@ -659,15 +758,35 @@ async function createHandoffLocked({
       : config.autoArchiveSource === true;
   let sourceArchived = false;
   let archiveSourceError = null;
-  if (shouldArchiveSource && sourceConversationId) {
-    try {
-      await callConversationService('UpdateConversation', {
-        conversationId: sourceConversationId,
-        annotations: { archived: true },
-      });
-      sourceArchived = true;
-    } catch (err) {
-      archiveSourceError = err instanceof Error ? err.message : String(err);
+  let sourceTitleMarked = false;
+  if (sourceConversationId) {
+    const srcUpdate = {};
+    if (shouldArchiveSource) {
+      srcUpdate.archived = true;
+    } else if (config.markSourceTitle !== false) {
+      const cleanSrcTitle = stripHandedOffPrefix(sourceTitle);
+      if (cleanSrcTitle && !sourceTitle.startsWith(HANDED_OFF_TITLE_PREFIX)) {
+        srcUpdate.title = `${HANDED_OFF_TITLE_PREFIX}${cleanSrcTitle}`;
+      }
+      const existingSrcTags = Array.isArray(sourceAnnotations?.tags) ? sourceAnnotations.tags : [];
+      const mergedSrcTags = [...new Set([...existingSrcTags.map((t) => String(t || '').trim()).filter(Boolean), 'handed-off'])];
+      if (mergedSrcTags.length !== existingSrcTags.length || !existingSrcTags.includes('handed-off')) {
+        srcUpdate.tags = mergedSrcTags;
+      }
+    }
+    if (Object.keys(srcUpdate).length > 0) {
+      try {
+        await callConversationService('UpdateConversation', {
+          conversationId: sourceConversationId,
+          annotations: srcUpdate,
+        });
+        if (srcUpdate.archived) sourceArchived = true;
+        if (srcUpdate.title || srcUpdate.tags) sourceTitleMarked = true;
+      } catch (err) {
+        if (shouldArchiveSource) {
+          archiveSourceError = err instanceof Error ? err.message : String(err);
+        }
+      }
     }
   }
 
@@ -679,12 +798,20 @@ async function createHandoffLocked({
     // 忽略自动清理错误
   }
 
+  const startModeNote =
+    startMode === 'standby'
+      ? '新窗已创建为待命模式：将仅执行 1 次轻量确认回合（不调用工具、不修改文件）。'
+      : '新窗已创建为接续模式：将基于交接上下文立即继续推进后续工作。';
+
   return {
     conversationId: newConversationId,
     title,
     relayRound,
     rootConversationId: effectiveRoot,
+    ...(rootGoal ? { rootGoal } : {}),
+    ...(pinnedConstraints.length > 0 ? { pinnedConstraints } : {}),
     startMode,
+    startModeNote,
     triggerReason: triggerReason || 'manual',
     requestedModel,
     resolvedModel,
@@ -695,7 +822,9 @@ async function createHandoffLocked({
     archivePath,
     sourceArchived,
     sourceLocked,
+    ...(sourceTitleMarked ? { sourceTitleMarked } : {}),
     ...(annotationsInherited.length > 0 ? { annotationsInherited } : {}),
+    ...(artifacts.length > 0 ? { artifacts } : {}),
     ...(missingSections.length > 0 ? { missingSections } : {}),
     ...(gitSnapshot ? { gitSnapshot } : {}),
     ...(prunedArchivesCount > 0 ? { prunedArchivesCount } : {}),
@@ -767,10 +896,19 @@ async function handleToolCall(name, rawArgs) {
       decision,
       relayRound: lineage.sourceRelayRound,
       rootConversationId: lineage.rootConversationId || null,
+      rootGoal: lineage.rootGoal || null,
+      pinnedConstraints: lineage.pinnedConstraints || [],
       isSubagent: Boolean(metrics.isSubagent || conversation?.parentConversationId),
       lastSeenModelName: pending?.lastSeenModelName || null,
+      resolvedModelPreview: resolveModelCandidates({
+        defaultModel: config.defaultModel,
+        lastSeenModelName: pending?.lastSeenModelName || '',
+        metrics,
+      }),
       criticalTiersFired: Array.isArray(pending?.criticalTiersFired) ? pending.criticalTiersFired : [],
       autoBlockedReason: decision.autoBlockedReason || pending?.autoBlockedReason || null,
+      lastDeferredReason: pending?.lastDeferredReason || null,
+      lastBadgeKey: pending?.lastBadgeKey || null,
       snoozedUntilStep: snoozeInfo?.untilLlmStep || snoozeInfo?.untilStep || null,
       muted: Boolean(snoozeInfo?.muted),
       snoozeInfo,
@@ -788,6 +926,12 @@ async function handleToolCall(name, rawArgs) {
     if (typeof args.handoffMode === 'string') patch.handoffMode = args.handoffMode;
     if (typeof args.hardLockOnHandoff === 'boolean') {
       patch.hardLockOnHandoff = args.hardLockOnHandoff;
+    }
+    if (typeof args.userBadgesEnabled === 'boolean') {
+      patch.userBadgesEnabled = args.userBadgesEnabled;
+    }
+    if (typeof args.markSourceTitle === 'boolean') {
+      patch.markSourceTitle = args.markSourceTitle;
     }
     if (args.contextPctThreshold !== undefined) patch.contextPctThreshold = args.contextPctThreshold;
     if (args.stepCountThreshold !== undefined) patch.stepCountThreshold = args.stepCountThreshold;
@@ -868,13 +1012,52 @@ async function handleToolCall(name, rawArgs) {
       };
     }
 
-    if (Object.keys(snoozedPatch).length > 0) {
-      patch.snoozed = snoozedPatch;
-    }
-
     const reopenId = String(args.reopenConversationId || '').trim();
     if (reopenId) {
       patch.handedOff = { [reopenId]: null };
+      // 解锁防回锁：若未显式同时指定 snooze，自动附加短暂静默缓冲避免 Stop 同轮立刻再次锁死
+      if (snoozeConvId !== reopenId) {
+        const metrics = await getConversationMetrics(reopenId);
+        const pending = readPendingState(reopenId);
+        const graceDelta = Math.min(current.cooldownSteps, 20);
+        const matched = Boolean(metrics.matched && metrics.mainStepCount !== null);
+        const baseLlm = matched ? metrics.mainStepCount : null;
+        const baseTraj = Number(metrics.rawStepCount || pending?.lastSeenTrajectorySteps || 0);
+        snoozedPatch[reopenId] = {
+          muted: false,
+          untilStep: Math.round((matched ? baseLlm : baseTraj) + graceDelta),
+          ...(baseLlm !== null ? { untilLlmStep: Math.round(baseLlm + graceDelta) } : {}),
+          ...(baseTraj > 0 ? { untilTrajectoryStep: Math.round(baseTraj + graceDelta * 3) } : {}),
+          basis: matched ? 'llm' : 'trajectory',
+          ...(matched && metrics.usedPct !== null ? { baselineContextPct: metrics.usedPct } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      // 尽力恢复原对话标题与移除 handed-off 标签
+      try {
+        const srcConv = await callConversationService('GetConversation', { conversationId: reopenId });
+        const curTitle = String(srcConv?.annotations?.title || '').trim();
+        const curTags = Array.isArray(srcConv?.annotations?.tags) ? srcConv.annotations.tags : [];
+        const annPatch = {};
+        if (curTitle.startsWith(HANDED_OFF_TITLE_PREFIX)) {
+          annPatch.title = stripHandedOffPrefix(curTitle);
+        }
+        if (curTags.includes('handed-off')) {
+          annPatch.tags = curTags.filter((t) => t !== 'handed-off');
+        }
+        if (Object.keys(annPatch).length > 0) {
+          await callConversationService('UpdateConversation', {
+            conversationId: reopenId,
+            annotations: annPatch,
+          });
+        }
+      } catch {
+        // ignore annotation restore failures
+      }
+    }
+
+    if (Object.keys(snoozedPatch).length > 0) {
+      patch.snoozed = snoozedPatch;
     }
 
     const updated = saveConfig(patch);
@@ -961,44 +1144,111 @@ async function handleToolCall(name, rawArgs) {
   if (name === 'list_handoffs') {
     const rawLimit = Number(args.limit);
     const limit =
-      Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(50, Math.round(rawLimit)) : 10;
+      Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.round(rawLimit)) : 10;
+    const projectFilter = String(args.projectId || '').trim();
+    const rootFilter = String(args.rootConversationId || '').trim();
+    const groupByRoot = args.groupByRoot === true;
     const handoffsDir = resolveHandoffsDir();
-    if (!existsSync(handoffsDir)) {
-      return { handoffsDir, items: [] };
-    }
     const chains = loadChains();
-    const files = readdirSync(handoffsDir)
-      .filter((f) => f.endsWith('.md'))
-      .sort((a, b) => b.localeCompare(a))
-      .slice(0, limit);
 
-    const items = files.map((filename) => {
-      const fullPath = join(handoffsDir, filename);
-      let head = '';
-      try {
-        head = readFileSync(fullPath, 'utf8').slice(0, 4096);
-      } catch {
-        head = '';
+    const archiveItems = [];
+    const seenNewIds = new Set();
+    if (existsSync(handoffsDir)) {
+      const files = readdirSync(handoffsDir)
+        .filter((f) => f.endsWith('.md'))
+        .sort((a, b) => b.localeCompare(a));
+      for (const filename of files) {
+        const fullPath = join(handoffsDir, filename);
+        let head = '';
+        try {
+          head = readFileSync(fullPath, 'utf8').slice(0, 4096);
+        } catch {
+          head = '';
+        }
+        const meta = parseHandoffHeader(head);
+        const newId = meta.newConversationId || null;
+        if (newId) seenNewIds.add(newId);
+        const chain = newId ? chains[newId] || null : null;
+        const item = {
+          filename,
+          path: fullPath,
+          title: meta.title || filename,
+          createdAt: meta.createdAt || null,
+          sourceConversationId: meta.sourceConversationId || null,
+          newConversationId: newId,
+          relayRound: chain?.relayRound || meta.relayRound || null,
+          rootConversationId: chain?.rootConversationId || meta.rootConversationId || meta.sourceConversationId || null,
+          rootGoal: chain?.rootGoal || null,
+          pinnedConstraints: Array.isArray(chain?.pinnedConstraints) ? chain.pinnedConstraints : [],
+          startMode: chain?.startMode || meta.startMode || null,
+          triggerReason: meta.triggerReason || null,
+          resolvedModel: meta.resolvedModel || null,
+          projectId: meta.projectId || chain?.projectId || 'outside-of-project',
+        };
+        if (projectFilter && item.projectId !== projectFilter) continue;
+        if (rootFilter && item.rootConversationId !== rootFilter) continue;
+        archiveItems.push(item);
       }
-      const meta = parseHandoffHeader(head);
-      const chain = meta.newConversationId ? chains[meta.newConversationId] || null : null;
-      return {
-        filename,
-        path: fullPath,
-        title: meta.title || filename,
-        createdAt: meta.createdAt || null,
-        sourceConversationId: meta.sourceConversationId || null,
-        newConversationId: meta.newConversationId || null,
-        relayRound: chain?.relayRound || meta.relayRound || null,
-        rootConversationId: chain?.rootConversationId || meta.rootConversationId || null,
-        startMode: chain?.startMode || meta.startMode || null,
-        triggerReason: meta.triggerReason || null,
-        resolvedModel: meta.resolvedModel || null,
-        projectId: meta.projectId || 'outside-of-project',
-      };
-    });
+    }
 
-    return { handoffsDir, items };
+    if (!groupByRoot) {
+      return { handoffsDir, items: archiveItems.slice(0, limit) };
+    }
+
+    // 合并 chains.json 中即使 markdown 已被清理的记录，构建完整接力链视图
+    const allItems = [...archiveItems];
+    for (const [newId, c] of Object.entries(chains)) {
+      if (seenNewIds.has(newId)) continue;
+      const proj = c?.projectId || 'outside-of-project';
+      const rootId = c?.rootConversationId || c?.sourceConversationId || newId;
+      if (projectFilter && proj !== projectFilter) continue;
+      if (rootFilter && rootId !== rootFilter) continue;
+      allItems.push({
+        filename: null,
+        path: c?.archivePath || null,
+        archivePruned: true,
+        title: c?.title || newId,
+        createdAt: c?.createdAt || null,
+        sourceConversationId: c?.sourceConversationId || null,
+        newConversationId: newId,
+        relayRound: c?.relayRound || null,
+        rootConversationId: rootId,
+        rootGoal: c?.rootGoal || null,
+        pinnedConstraints: Array.isArray(c?.pinnedConstraints) ? c.pinnedConstraints : [],
+        startMode: c?.startMode || null,
+        triggerReason: null,
+        resolvedModel: null,
+        projectId: proj,
+      });
+    }
+
+    const grouped = new Map();
+    for (const item of allItems) {
+      const rootKey = item.rootConversationId || item.newConversationId || item.title;
+      if (!grouped.has(rootKey)) grouped.set(rootKey, []);
+      grouped.get(rootKey).push(item);
+    }
+    const chainViews = [];
+    for (const [rootConversationId, rows] of grouped.entries()) {
+      rows.sort((a, b) => (Number(a.relayRound || 0) - Number(b.relayRound || 0)) || String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+      const latest = rows[rows.length - 1];
+      const firstGoal = rows.find((r) => r.rootGoal)?.rootGoal || null;
+      const mergedConstraints = mergeConstraints([], rows.flatMap((r) => r.pinnedConstraints || []));
+      chainViews.push({
+        rootConversationId,
+        title: latest?.title || rootConversationId,
+        projectId: latest?.projectId || 'outside-of-project',
+        rootGoal: firstGoal,
+        pinnedConstraints: mergedConstraints,
+        totalRounds: rows.length,
+        latestConversationId: latest?.newConversationId || null,
+        latestArchivePath: latest?.path || null,
+        latestCreatedAt: latest?.createdAt || null,
+        items: rows,
+      });
+    }
+    chainViews.sort((a, b) => String(b.latestCreatedAt || '').localeCompare(String(a.latestCreatedAt || '')));
+    return { handoffsDir, chains: chainViews.slice(0, limit) };
   }
 
   if (name === 'prune_handoffs') {

@@ -1,4 +1,5 @@
 import {
+  detectPendingUserDecisionFromTranscript,
   evaluateHandoffDecision,
   getConversationMetrics,
   loadConfig,
@@ -23,8 +24,9 @@ function continueWith(reason) {
   process.stdout.write(JSON.stringify({ decision: 'continue', reason }));
 }
 
-function buildAutoStopReason({ conversationId, decision, cwd }) {
+function buildAutoStopReason({ conversationId, decision, cwd, artifactDirectoryPath }) {
   const cwdPart = cwd ? `, cwd: "${cwd}"` : '';
+  const artPart = artifactDirectoryPath ? `, artifactDirectoryPath: "${artifactDirectoryPath}"` : '';
   return [
     '<session-handoff-auto>',
     `本轮已收尾且空闲，已触发自动阶段交接（${decision.metricShort}；${decision.reasons.join('；')}）。`,
@@ -32,14 +34,14 @@ function buildAutoStopReason({ conversationId, decision, cwd }) {
     '1. 若你刚才回复末尾正在向用户提出待拍板的业务问题、补充信息请求，或处于 Plan Mode 待审批状态 → 本轮不要交接，只回复 1 句说明「交接已延后至决策完成后」即结束。',
     '2. 否则立即进入「仅交接」模式（不再改文件/提交/跑命令）：',
     '   - 按 session-handoff Skill 的 6 段式模板提炼高密度上下文（800-1500 字，含精确绝对路径、已验证结果、未完成事项与第一步动作）。',
-    `   - 只调用一次 create_handoff_conversation（sourceConversationId: "${conversationId}"${cwdPart}, triggerReason: "${decision.triggerKind}"）。`,
+    `   - 只调用一次 create_handoff_conversation（sourceConversationId: "${conversationId}"${cwdPart}${artPart}, triggerReason: "${decision.triggerKind}"）。`,
     '   - 若本轮任务已全部完结无后续自动执行项，传 startMode: "standby"（避免新窗空转执行）；若仍有未完任务/无人值守计划需新窗立即接续，传 startMode: "continue"。',
     '   - 工具返回 HANDOFF_COMPLETE 后立即停止，仅回复新会话链接、接力轮数与 1 句状态（原对话已锁定）。',
     '</session-handoff-auto>',
   ].join('\n');
 }
 
-function buildAskStopReason({ conversationId, decision, config, cwd }) {
+function buildAskStopReason({ conversationId, decision, config, cwd, artifactDirectoryPath }) {
   const opt1 = '(Recommended) 整理交接并开启同项目新对话';
   const opt2 = `忽略本次（上下文再涨 +${config.contextEscalationPct}% 或 +${config.cooldownSteps} 步后再提醒）`;
   const opt3 = '本会话不再提醒（做完后我再手动喊交接）';
@@ -47,6 +49,7 @@ function buildAskStopReason({ conversationId, decision, config, cwd }) {
     ? `（自动接力已保护暂停：${decision.autoBlockedReason}）`
     : '';
   const cwdPart = cwd ? `, cwd: "${cwd}"` : '';
+  const artPart = artifactDirectoryPath ? `, artifactDirectoryPath: "${artifactDirectoryPath}"` : '';
   return [
     '<session-handoff-alert>',
     `本轮已收尾且空闲，触发阶段交接提醒${blockNote}（${decision.metricShort}；${decision.reasons.join('；')}）。`,
@@ -54,7 +57,7 @@ function buildAskStopReason({ conversationId, decision, config, cwd }) {
     '2. 否则单独发起一次只含以下 1 个问题的 ask_question（若无 ask_question 工具则输出 1 行极简询问）：',
     `   - question: "阶段交接提醒（${decision.metricShort}），请选择后续动作："`,
     `   - options: ["${opt1}", "${opt2}", "${opt3}"]`,
-    `3. 用户选第 1 项 → 仅调用一次 create_handoff_conversation（sourceConversationId: "${conversationId}"${cwdPart}, triggerReason: "ask", startMode: "standby" 或未完任务时 "continue"），返回即停。`,
+    `3. 用户选第 1 项 → 仅调用一次 create_handoff_conversation（sourceConversationId: "${conversationId}"${cwdPart}${artPart}, triggerReason: "ask", startMode: "standby" 或未完任务时 "continue"），返回即停。`,
     `4. 选第 2 项 → 调用 handoff_configure({ snoozeConversationId: "${conversationId}", snoozeSteps: ${config.cooldownSteps} }) 后结束。`,
     `5. 选第 3 项 → 调用 handoff_configure({ muteConversationId: "${conversationId}" }) 后结束。`,
     '未经确认严禁调用 create_handoff_conversation。',
@@ -117,6 +120,7 @@ async function main() {
         criticalTiersFired: [],
         lastAlertContextPct: metrics.usedPct,
         autoBlockedReason: null,
+        lastDeferredReason: null,
       });
     } catch {
       // ignore
@@ -139,6 +143,21 @@ async function main() {
     return allowStop();
   }
 
+  // 零 token 延后：检查 transcript 末尾是否正在等待用户决策/审批，避免白烧 1 次模型调用
+  const transcriptCheck = detectPendingUserDecisionFromTranscript(input?.transcriptPath);
+  if (transcriptCheck.pending) {
+    try {
+      writePendingState(conversationId, {
+        ...state,
+        lastDeferredReason: transcriptCheck.reason,
+        lastDeferredAt: new Date().toISOString(),
+      });
+    } catch {
+      // ignore
+    }
+    return allowStop();
+  }
+
   try {
     writePendingState(conversationId, {
       ...state,
@@ -150,6 +169,7 @@ async function main() {
       lastAlertContextPct: metrics.matched ? metrics.usedPct : null,
       lastTriggerMode: decision.triggerKind,
       autoBlockedReason: decision.autoBlockedReason,
+      lastDeferredReason: null,
       reasons: decision.reasons,
     });
   } catch {
@@ -157,10 +177,11 @@ async function main() {
   }
 
   const cwd = String(input?.cwd || '').trim();
+  const artifactDirectoryPath = String(input?.artifactDirectoryPath || '').trim();
   if (decision.triggerKind === 'auto_soft' || decision.triggerKind === 'auto_critical') {
-    return continueWith(buildAutoStopReason({ conversationId, decision, cwd }));
+    return continueWith(buildAutoStopReason({ conversationId, decision, cwd, artifactDirectoryPath }));
   }
-  return continueWith(buildAskStopReason({ conversationId, decision, config, cwd }));
+  return continueWith(buildAskStopReason({ conversationId, decision, config, cwd, artifactDirectoryPath }));
 }
 
 main().catch(() => {

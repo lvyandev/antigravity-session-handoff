@@ -66,6 +66,14 @@ foreach ($item in $items) {
   Copy-Item -LiteralPath $src -Destination $Dest -Recurse -Force
 }
 
+# On Windows (cmd /c), replace the POSIX fast-path sh gate with direct Node invocation
+$hooksPath = Join-Path $Dest 'hooks.json'
+if (Test-Path -LiteralPath $hooksPath) {
+  $hooksText = Get-Content -LiteralPath $hooksPath -Raw -Encoding UTF8
+  $hooksText = $hooksText.Replace('sh ./scripts/handoff-pretool-fast.sh', 'node --no-warnings ./scripts/handoff-pretool-hook.mjs')
+  Set-Content -LiteralPath $hooksPath -Value $hooksText -Encoding UTF8 -NoNewline
+}
+
 Write-Host "Installed session-handoff into: $Dest"
 Write-Host ''
 Write-Host 'Next step:'
