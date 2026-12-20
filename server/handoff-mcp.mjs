@@ -16,24 +16,33 @@ import {
   collectArtifactFiles,
   collectGitSnapshot,
   evaluateHandoffDecision,
+  evaluateSummaryQuality,
+  extractPinnedConstraintsFromSummary,
   extractRootGoalFromSummary,
+  extractUserGoalContextFromTranscript,
   formatRelayTitle,
   getConversationMetrics,
   HANDED_OFF_TITLE_PREFIX,
   loadChains,
   loadConfig,
+  MAX_ROOT_GOAL_CHARS,
   parseHandoffHeader,
   pruneHandoffArchives,
   readJsonSafe,
   readPendingState,
   recordChainEntry,
+  resolveEffectiveConfig,
   resolveHandoffsDir,
   resolveModelCandidates,
   resolvePendingState,
   resolveRelayLineage,
   saveConfig,
+  searchCloudHandoffs,
   stripHandedOffPrefix,
   stripRelayPrefix,
+  syncHandoffToCloud,
+  truncateSmartMarkdown,
+  writePendingState,
 } from '../lib/common.mjs';
 
 export { formatRelayTitle, stripRelayPrefix };
@@ -80,6 +89,10 @@ const TOOLS = [
         conversationId: {
           type: 'string',
           description: 'Conversation ID to inspect (defaults to ANTIGRAVITY_CONVERSATION_ID or active snapshot).',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional workspace path used to preview projectOverrides matching.',
         },
       },
       additionalProperties: false,
@@ -195,6 +208,14 @@ const TOOLS = [
           type: 'string',
           description: 'Unlock a conversation that was already handed off, ONLY when the user explicitly asks to keep working in the original conversation.',
         },
+        projectOverrides: {
+          type: 'object',
+          description: 'Per-project config overrides keyed by projectId, cwd prefix, or repo directory basename. Set a key to null to delete.',
+        },
+        cloudSync: {
+          type: 'object',
+          description: 'Opt-in cross-device redacted handoff sync via MCP HTTP JSON-RPC (enabled, endpoint, tokenFile, deviceLabel, defaultDomain, autoSync, timeoutMs, projectMap). Never pass plaintext tokens.',
+        },
       },
       additionalProperties: false,
     },
@@ -301,6 +322,15 @@ const TOOLS = [
           type: 'boolean',
           description: 'Group relay rounds by rootConversationId using chains.json (default false).',
         },
+        includeCloud: {
+          type: 'boolean',
+          description: 'Also query configured dev-brain cloud sync store for cross-device handoff summaries (default false).',
+        },
+        cloudDomain: {
+          type: 'string',
+          enum: ['personal', 'work'],
+          description: 'Optional isolated domain when includeCloud is true.',
+        },
       },
       additionalProperties: false,
     },
@@ -384,6 +414,12 @@ function formatEnvSnapshotSection(git, artifacts) {
     lines.push(
       `- **Git**: 分支 \`${git.branch}\` · HEAD \`${git.head}\` · 变更 ${git.changedCount} 项（暂存 ${git.stagedCount} / 未暂存或未跟踪 ${git.dirtyCount}）`
     );
+    if (Array.isArray(git.changedFiles) && git.changedFiles.length > 0) {
+      lines.push(`- **改动文件（最多 15 项）**: ${git.changedFiles.map((f) => `\`${f}\``).join('、')}`);
+    }
+    if (Array.isArray(git.recentCommits) && git.recentCommits.length > 0) {
+      lines.push(`- **近期提交**: ${git.recentCommits.map((c) => `\`${c}\``).join('；')}`);
+    }
   }
   if (Array.isArray(artifacts) && artifacts.length > 0) {
     lines.push('- **本会话产物（Artifact）**:');
@@ -395,9 +431,18 @@ function formatEnvSnapshotSection(git, artifacts) {
   return ['## 环境快照（自动附带）', ...lines].join('\n');
 }
 
-function formatAnchoredGoalSection(rootGoal, pinnedConstraints, prevArchivePath) {
+function formatAnchoredGoalSection(rootGoal, pinnedConstraints, prevArchivePath, originRequest = '', recentDirectives = []) {
   const lines = [];
   if (rootGoal) lines.push(`- **原始目标**: ${rootGoal}`);
+  if (originRequest && originRequest !== rootGoal) {
+    lines.push(`- **首轮用户原话摘录**: ${originRequest}`);
+  }
+  if (Array.isArray(recentDirectives) && recentDirectives.length > 0) {
+    lines.push('- **近期用户修正/补充（防范围漂移）**:');
+    for (const d of recentDirectives) {
+      lines.push(`  - ${d}`);
+    }
+  }
   if (Array.isArray(pinnedConstraints) && pinnedConstraints.length > 0) {
     lines.push('- **硬性约束（跨轮锁定）**:');
     for (const c of pinnedConstraints) {
@@ -491,7 +536,17 @@ async function createHandoffLocked({
     }
   }
 
-  const lineage = resolveRelayLineage(sourceConversationId, sourceTitle, config);
+  const state = sourceConversationId ? readPendingState(sourceConversationId) : {};
+  const metrics = sourceConversationId ? await getConversationMetrics(sourceConversationId) : null;
+  const effectiveCwd = String(args.cwd || '').trim() || metrics?.workspacePath || '';
+  const effResolved = resolveEffectiveConfig(config, {
+    projectId,
+    cwd: effectiveCwd,
+    workspaceUri: metrics?.workspaceUri || '',
+  });
+  const effConfig = effResolved.config;
+
+  const lineage = resolveRelayLineage(sourceConversationId, sourceTitle, effConfig);
   const relayRound = lineage.sourceRelayRound + 1;
   const rootConversationId = lineage.rootConversationId || sourceConversationId || '';
   const title = formatRelayTitle(rawTitle, relayRound);
@@ -500,10 +555,31 @@ async function createHandoffLocked({
   if (
     triggerReason === 'auto_soft' &&
     args.force !== true &&
-    lineage.sourceRelayRound >= config.maxAutoRelayRounds
+    lineage.sourceRelayRound >= effConfig.maxAutoRelayRounds
   ) {
     throw new Error(
-      `AUTO_RELAY_LIMIT_REACHED: 当前接力轮数已达上限 (${lineage.sourceRelayRound}/${config.maxAutoRelayRounds})；请转为人工确认或传 force: true。`
+      `AUTO_RELAY_LIMIT_REACHED: 当前接力轮数已达上限 (${lineage.sourceRelayRound}/${effConfig.maxAutoRelayRounds})；请转为人工确认或传 force: true。`
+    );
+  }
+
+  // 交接总结分级质量闸门：manual/ask/auto_soft 首轮拦截明显空洞泛化总结；retry 或 auto_critical 降级放行防死循环
+  const retryCount = Number(state?.summaryRejectCount || 0);
+  const quality = evaluateSummaryQuality(summaryMarkdown, { triggerReason, retryCount });
+  if (quality.shouldReject && args.force !== true) {
+    if (sourceConversationId) {
+      try {
+        writePendingState(sourceConversationId, {
+          ...state,
+          summaryRejectCount: retryCount + 1,
+          lastQualityIssues: quality.issues,
+        });
+      } catch {
+        // ignore
+      }
+    }
+    throw new Error(
+      `SUMMARY_QUALITY_CHECK_FAILED: 交接总结质量未通过（${quality.issues.join('；')}）。` +
+        '请补齐 6 段结构（第 1 节拆出「原始目标」与「当前阶段」及验收标准，写明精确路径/ID/命令/已否决方案与具体第一步动作）后重试；若为紧急收口再次提交将自动降级放行。'
     );
   }
 
@@ -515,35 +591,51 @@ async function createHandoffLocked({
   const inheritAnnotations =
     typeof args.inheritAnnotations === 'boolean'
       ? args.inheritAnnotations
-      : config.inheritAnnotations !== false;
+      : effConfig.inheritAnnotations !== false;
 
-  const gitSnapshot = args.cwd ? collectGitSnapshot(args.cwd) : null;
+  const gitSnapshot = effectiveCwd ? collectGitSnapshot(effectiveCwd) : null;
   const artifacts = collectArtifactFiles(args.artifactDirectoryPath, sourceConversationId);
   const envSection = formatEnvSnapshotSection(gitSnapshot, artifacts);
-  const missingSections = detectMissingSections(summaryMarkdown);
+  const missingSections = quality.missingSections.length > 0 ? quality.missingSections : detectMissingSections(summaryMarkdown);
 
-  // 链级锚定目标：首轮自动从第 1 节抽取，后续轮次自动透传防衰减
-  const rootGoal =
-    String(args.rootGoal || '').trim().slice(0, 320) ||
-    lineage.rootGoal ||
-    extractRootGoalFromSummary(summaryMarkdown);
-  const pinnedConstraints = mergeConstraints(lineage.pinnedConstraints, args.pinnedConstraints);
+  // 客观目标锚点：从真实 transcript.jsonl 提取首轮用户原话与近期修正指令（防高上下文回忆泛化）
+  const srcGoalCtx = sourceConversationId ? extractUserGoalContextFromTranscript('', sourceConversationId) : { originRequest: '', recentUserDirectives: [] };
+  const rootOriginRequest =
+    rootConversationId && rootConversationId !== sourceConversationId
+      ? extractUserGoalContextFromTranscript('', rootConversationId).originRequest
+      : srcGoalCtx.originRequest;
+
+  // 链级锚定目标：显式 override > 链上已有 > 根会话原话（防第 1 轮遗漏） > 第 1 节目标行（已过滤阶段行且优雅截断）
+  const explicitGoal = String(args.rootGoal || '').trim();
+  const rootGoal = explicitGoal
+    ? truncateSmartMarkdown(explicitGoal, MAX_ROOT_GOAL_CHARS)
+    : lineage.rootGoal ||
+      truncateSmartMarkdown(rootOriginRequest, MAX_ROOT_GOAL_CHARS) ||
+      extractRootGoalFromSummary(summaryMarkdown);
+
+  // 自动合并：链上既有约束 + 显式传参 + 第 5 节高信号硬约束
+  const autoConstraints = extractPinnedConstraintsFromSummary(summaryMarkdown, 8);
+  const pinnedConstraints = mergeConstraints(
+    mergeConstraints(lineage.pinnedConstraints, args.pinnedConstraints),
+    autoConstraints
+  );
   const prevArchivePath = lineage.prevArchivePath || '';
-  const anchoredSection =
-    relayRound >= 2 || args.rootGoal || (Array.isArray(args.pinnedConstraints) && args.pinnedConstraints.length > 0)
-      ? formatAnchoredGoalSection(rootGoal, pinnedConstraints, prevArchivePath)
-      : '';
+  const anchoredSection = formatAnchoredGoalSection(
+    rootGoal,
+    pinnedConstraints,
+    prevArchivePath,
+    rootOriginRequest,
+    srcGoalCtx.recentUserDirectives
+  );
 
-  const state = sourceConversationId ? readPendingState(sourceConversationId) : {};
-  const metrics = sourceConversationId ? await getConversationMetrics(sourceConversationId) : null;
   const modelCandidates = resolveModelCandidates({
     requestedModel: args.model,
-    defaultModel: config.defaultModel,
+    defaultModel: effConfig.defaultModel,
     lastSeenModelName: state?.lastSeenModelName || '',
     metrics,
   });
   const requestedModel =
-    String(args.model || '').trim() || String(config.defaultModel || 'inherit').trim();
+    String(args.model || '').trim() || String(effConfig.defaultModel || 'inherit').trim();
 
   const handoffsDir = resolveHandoffsDir();
   mkdirSync(handoffsDir, { recursive: true });
@@ -609,11 +701,14 @@ async function createHandoffLocked({
   promptLines.push('', '---', '');
   if (startMode === 'standby') {
     promptLines.push(
-      '【交接归档待命】上一阶段任务已完结。本轮请**不要调用任何工具、不要修改任何文件、不要开始执行任务**，仅用 1 句回复确认已接收交接上下文并等待用户下一步指令。'
+      '【交接归档待命】上一阶段任务已收口，当前进入待命状态。本轮请**不要调用任何工具、不要修改任何文件、不要开始执行任务**，改为输出一张精炼的「交接接收卡片」后等待用户拍板：',
+      '1. **1 句确认**：已接收的原始目标锚点与上轮收口状态（含关键 commit/Issue ID，如无则省略）；',
+      '2. **剩余待办 / 可选下一步**（2–4 条短项，来自第 4/6 节，便于用户直接选下一步）；',
+      '3. **未覆盖边界 / 硬红线**（1–2 条，来自第 3/5 节，无则省略）。'
     );
   } else {
     promptLines.push(
-      '请基于以上交接上下文立即接续推进后续工作；开始修改前先核对上述关键文件与未完成事项（第 6 节第一步动作）。'
+      '请基于以上交接上下文与链级锚定目标立即接续推进后续工作；开始修改前先核对上述关键文件、硬性约束与第 6 节第一步动作。'
     );
   }
 
@@ -755,7 +850,7 @@ async function createHandoffLocked({
   const shouldArchiveSource =
     typeof args.archiveSource === 'boolean'
       ? args.archiveSource
-      : config.autoArchiveSource === true;
+      : effConfig.autoArchiveSource === true;
   let sourceArchived = false;
   let archiveSourceError = null;
   let sourceTitleMarked = false;
@@ -763,7 +858,7 @@ async function createHandoffLocked({
     const srcUpdate = {};
     if (shouldArchiveSource) {
       srcUpdate.archived = true;
-    } else if (config.markSourceTitle !== false) {
+    } else if (effConfig.markSourceTitle !== false) {
       const cleanSrcTitle = stripHandedOffPrefix(sourceTitle);
       if (cleanSrcTitle && !sourceTitle.startsWith(HANDED_OFF_TITLE_PREFIX)) {
         srcUpdate.title = `${HANDED_OFF_TITLE_PREFIX}${cleanSrcTitle}`;
@@ -790,6 +885,26 @@ async function createHandoffLocked({
     }
   }
 
+  let cloudSyncResult = null;
+  if (effResolved.cloudSyncEnabled && config.cloudSync?.autoSync !== false) {
+    cloudSyncResult = await syncHandoffToCloud({
+      cloudSync: config.cloudSync,
+      enabledOverride: effResolved.cloudSyncEnabled,
+      projectId,
+      cwd: effectiveCwd,
+      gitSnapshot,
+      title,
+      relayRound,
+      rootConversationId: effectiveRoot,
+      newConversationId,
+      rootGoal,
+      pinnedConstraints,
+      summaryMarkdown,
+      startMode,
+      archiveFilename,
+    });
+  }
+
   let prunedArchivesCount = 0;
   try {
     const pruneRes = pruneHandoffArchives();
@@ -800,8 +915,8 @@ async function createHandoffLocked({
 
   const startModeNote =
     startMode === 'standby'
-      ? '新窗已创建为待命模式：将仅执行 1 次轻量确认回合（不调用工具、不修改文件）。'
-      : '新窗已创建为接续模式：将基于交接上下文立即继续推进后续工作。';
+      ? '新窗已创建为待命模式：将仅执行 1 次轻量确认回合（不调用工具、不修改文件，输出接收确认、待办清单与关键红线）。'
+      : '新窗已创建为接续模式：将基于交接上下文与锚定目标立即继续推进后续工作。';
 
   return {
     conversationId: newConversationId,
@@ -822,10 +937,13 @@ async function createHandoffLocked({
     archivePath,
     sourceArchived,
     sourceLocked,
+    ...(effResolved.matchedKey ? { matchedProjectOverrideKey: effResolved.matchedKey } : {}),
     ...(sourceTitleMarked ? { sourceTitleMarked } : {}),
     ...(annotationsInherited.length > 0 ? { annotationsInherited } : {}),
     ...(artifacts.length > 0 ? { artifacts } : {}),
     ...(missingSections.length > 0 ? { missingSections } : {}),
+    ...(quality.warnings.length > 0 ? { qualityWarnings: quality.warnings } : {}),
+    ...(cloudSyncResult ? { cloudSyncResult } : {}),
     ...(gitSnapshot ? { gitSnapshot } : {}),
     ...(prunedArchivesCount > 0 ? { prunedArchivesCount } : {}),
     ...(sourceLockError ? { sourceLockError } : {}),
@@ -867,17 +985,23 @@ async function handleToolCall(name, rawArgs) {
     const snoozeInfo = convId ? config.snoozed?.[convId] || null : null;
     const handedOffInfo = convId ? config.handedOff?.[convId] || null : null;
     const pending = convId ? readPendingState(convId) : {};
+    const effResolved = resolveEffectiveConfig(config, {
+      projectId: conversation?.projectId || '',
+      cwd: String(args.cwd || '').trim() || metrics.workspacePath || '',
+      workspaceUri: metrics.workspaceUri || '',
+    });
+    const effCfg = effResolved.config;
     const lineage = resolveRelayLineage(
       convId,
       conversation?.title || metrics.title || '',
-      config
+      effCfg
     );
     const trajectorySteps =
       metrics.matched && Number(metrics.rawStepCount) > 0
         ? Number(metrics.rawStepCount)
         : Number(pending?.lastSeenTrajectorySteps || pending?.lastAlertTrajectoryStep || 0);
     const decision = evaluateHandoffDecision({
-      config,
+      config: effCfg,
       metrics,
       state: pending,
       snoozeInfo,
@@ -885,10 +1009,15 @@ async function handleToolCall(name, rawArgs) {
       currentRelayRound: lineage.sourceRelayRound,
       phase: 'status',
     });
+    const goalCtx = convId ? extractUserGoalContextFromTranscript('', lineage.rootConversationId || convId) : { originRequest: '' };
 
     return {
       conversationId: convId || null,
       config,
+      effectiveConfig: effCfg,
+      matchedProjectOverrideKey: effResolved.matchedKey,
+      matchedProjectOverrideBy: effResolved.matchedBy,
+      cloudSyncEnabled: effResolved.cloudSyncEnabled,
       metrics,
       snapshot: metrics,
       thresholdReached: decision.thresholdReached,
@@ -897,11 +1026,12 @@ async function handleToolCall(name, rawArgs) {
       relayRound: lineage.sourceRelayRound,
       rootConversationId: lineage.rootConversationId || null,
       rootGoal: lineage.rootGoal || null,
+      originRequestPreview: goalCtx.originRequest || null,
       pinnedConstraints: lineage.pinnedConstraints || [],
       isSubagent: Boolean(metrics.isSubagent || conversation?.parentConversationId),
       lastSeenModelName: pending?.lastSeenModelName || null,
       resolvedModelPreview: resolveModelCandidates({
-        defaultModel: config.defaultModel,
+        defaultModel: effCfg.defaultModel,
         lastSeenModelName: pending?.lastSeenModelName || '',
         metrics,
       }),
@@ -969,6 +1099,16 @@ async function handleToolCall(name, rawArgs) {
     }
     if (typeof args.autoArchiveSource === 'boolean') {
       patch.autoArchiveSource = args.autoArchiveSource;
+    }
+    if (args.projectOverrides && typeof args.projectOverrides === 'object' && !Array.isArray(args.projectOverrides)) {
+      patch.projectOverrides = args.projectOverrides;
+    }
+    if (args.cloudSync && typeof args.cloudSync === 'object' && !Array.isArray(args.cloudSync)) {
+      const sanitizedCloud = { ...args.cloudSync };
+      delete sanitizedCloud.token;
+      delete sanitizedCloud.apiKey;
+      delete sanitizedCloud.api_key;
+      patch.cloudSync = sanitizedCloud;
     }
 
     const snoozedPatch = {};
@@ -1148,8 +1288,11 @@ async function handleToolCall(name, rawArgs) {
     const projectFilter = String(args.projectId || '').trim();
     const rootFilter = String(args.rootConversationId || '').trim();
     const groupByRoot = args.groupByRoot === true;
+    const includeCloud = args.includeCloud === true;
+    const cloudDomain = String(args.cloudDomain || '').trim().toLowerCase();
     const handoffsDir = resolveHandoffsDir();
     const chains = loadChains();
+    const config = loadConfig();
 
     const archiveItems = [];
     const seenNewIds = new Set();
@@ -1192,7 +1335,18 @@ async function handleToolCall(name, rawArgs) {
     }
 
     if (!groupByRoot) {
-      return { handoffsDir, items: archiveItems.slice(0, limit) };
+      const out = { handoffsDir, items: archiveItems.slice(0, limit) };
+      if (includeCloud) {
+        const cloud = await searchCloudHandoffs({
+          cloudSync: config.cloudSync,
+          domain: cloudDomain,
+          projectId: projectFilter,
+          limit,
+        });
+        out.cloudStatus = { available: cloud.available, domain: cloud.domain || null, reason: cloud.reason || null, error: cloud.error || null };
+        out.cloudItems = cloud.items;
+      }
+      return out;
     }
 
     // 合并 chains.json 中即使 markdown 已被清理的记录，构建完整接力链视图
@@ -1248,7 +1402,18 @@ async function handleToolCall(name, rawArgs) {
       });
     }
     chainViews.sort((a, b) => String(b.latestCreatedAt || '').localeCompare(String(a.latestCreatedAt || '')));
-    return { handoffsDir, chains: chainViews.slice(0, limit) };
+    const out = { handoffsDir, chains: chainViews.slice(0, limit) };
+    if (includeCloud) {
+      const cloud = await searchCloudHandoffs({
+        cloudSync: config.cloudSync,
+        domain: cloudDomain,
+        projectId: projectFilter,
+        limit,
+      });
+      out.cloudStatus = { available: cloud.available, domain: cloud.domain || null, reason: cloud.reason || null, error: cloud.error || null };
+      out.cloudItems = cloud.items;
+    }
+    return out;
   }
 
   if (name === 'prune_handoffs') {

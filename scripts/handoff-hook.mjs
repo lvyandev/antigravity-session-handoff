@@ -1,8 +1,10 @@
 import {
   evaluateHandoffDecision,
+  extractUserGoalContextFromTranscript,
   getConversationMetrics,
   loadConfig,
   readPendingState,
+  resolveEffectiveConfig,
   resolveRelayLineage,
   writePendingState,
 } from '../lib/common.mjs';
@@ -40,13 +42,19 @@ function buildLockedMessage(conversationId, info) {
 }
 
 /** 仅在新跨越危险阶梯线（如 80%/88%/93%）时注入极简紧急提示，避免长文本污染上下文 */
-function buildCriticalMessage({ conversationId, decision, cwd }) {
+function buildCriticalMessage({ conversationId, decision, cwd, rootGoal, pinnedConstraints }) {
   const cwdHint = cwd ? `, cwd: "${cwd}"` : '';
+  const anchorLines = [];
+  if (rootGoal) anchorLines.push(`锚定原始目标（勿被子任务覆盖）：${rootGoal.slice(0, 200)}`);
+  if (Array.isArray(pinnedConstraints) && pinnedConstraints.length > 0) {
+    anchorLines.push(`跨轮硬约束：${pinnedConstraints.slice(0, 3).join('；')}`);
+  }
   if (decision.triggerKind === 'auto_critical') {
     return [
       '<session-handoff-critical>',
       `紧急接力（${decision.metricShort}）：${decision.reasons[0] || '突破危险线'}。`,
-      `完成当前最小原子步骤后勿再开新子任务；立即整理 6 段式摘要并调用 create_handoff_conversation（sourceConversationId: "${conversationId}"${cwdHint}, triggerReason: "auto_critical", startMode: "continue" 或已完结时 "standby"），返回链接即停。`,
+      ...anchorLines,
+      `完成当前最小原子步骤后勿再开新子任务；立即整理 6 段式摘要（第 1 节拆出「原始目标」与「当前阶段」，保留精确路径/ID/验收标准/已否决方案）并调用 create_handoff_conversation（sourceConversationId: "${conversationId}"${cwdHint}, triggerReason: "auto_critical", startMode: "continue" 或已完结时 "standby"），返回链接即停。`,
       '</session-handoff-critical>',
     ].join('\n');
   }
@@ -56,6 +64,7 @@ function buildCriticalMessage({ conversationId, decision, cwd }) {
   return [
     '<session-handoff-critical>',
     `危险线提醒${blockNote}（${decision.metricShort}）：${decision.reasons[0] || '突破危险线'}。`,
+    ...anchorLines,
     '完成当前原子步骤后，单独发起一次只含交接问题的 ask_question（立即交接 / 忽略本次 / 本会话不再提醒），未经确认勿自动开新窗。',
     '</session-handoff-critical>',
   ].join('\n');
@@ -124,14 +133,24 @@ async function main() {
     return emit();
   }
 
+  const cwd = String(input?.cwd || '').trim() || metrics.workspacePath || '';
+  const { config: effCfg } = resolveEffectiveConfig(config, {
+    cwd,
+    workspaceUri: metrics.workspaceUri,
+  });
+  if (!effCfg.enabled || effCfg.handoffMode === 'off') {
+    if (modelChanged) persistState({});
+    return emit();
+  }
+
   const initialNumSteps = Number(input?.initialNumSteps ?? 0);
   const trajectorySteps = Number.isFinite(initialNumSteps) ? initialNumSteps : 0;
   const prevTrajSeen = Number(state?.lastSeenTrajectorySteps || 0);
   const trajChanged = !metrics.matched && trajectorySteps > 0 && Math.abs(trajectorySteps - prevTrajSeen) >= 10;
-  const lineage = resolveRelayLineage(conversationId, metrics.title || '', config);
+  const lineage = resolveRelayLineage(conversationId, metrics.title || '', effCfg);
 
   const decision = evaluateHandoffDecision({
-    config,
+    config: effCfg,
     metrics,
     state,
     snoozeInfo,
@@ -143,11 +162,11 @@ async function main() {
   // 零 token 用户可见徽章（模型完全不可见，仅在状态跃迁时渲染一次）
   let userBadge = '';
   let nextBadgeKey = String(state?.lastBadgeKey || '');
-  if (badgesEnabled) {
+  if (effCfg.userBadgesEnabled !== false) {
     if (decision.compactionReset && metrics.usedPct !== null) {
       nextBadgeKey = `compaction:${Math.floor(metrics.usedPct)}`;
       userBadge = `> ♻️ **Session Handoff**：检测到上下文压缩回落（当前 **${metrics.usedPct.toFixed(1)}%**），已自动复位告警计数与阶梯状态。`;
-    } else if (decision.autoBlockedReason && config.handoffMode === 'auto') {
+    } else if (decision.autoBlockedReason && effCfg.handoffMode === 'auto') {
       const bk = `blocked:${decision.autoBlockedReason}`;
       if (state?.lastBadgeKey !== bk) {
         nextBadgeKey = bk;
@@ -157,13 +176,13 @@ async function main() {
       !decision.shouldTrigger &&
       metrics.matched &&
       metrics.usedPct !== null &&
-      metrics.usedPct >= Math.max(40, config.contextPctThreshold - 10) &&
-      metrics.usedPct < config.contextPctThreshold
+      metrics.usedPct >= Math.max(40, effCfg.contextPctThreshold - 10) &&
+      metrics.usedPct < effCfg.contextPctThreshold
     ) {
-      const bk = `approaching:${config.contextPctThreshold}`;
+      const bk = `approaching:${effCfg.contextPctThreshold}`;
       if (state?.lastBadgeKey !== bk) {
         nextBadgeKey = bk;
-        userBadge = `> 📊 **Session Handoff**：主会话上下文已达 **${metrics.usedPct.toFixed(1)}%**（软阈值 ${config.contextPctThreshold}%，模式 \`${config.handoffMode}\`）。`;
+        userBadge = `> 📊 **Session Handoff**：主会话上下文已达 **${metrics.usedPct.toFixed(1)}%**（软阈值 ${effCfg.contextPctThreshold}%，模式 \`${effCfg.handoffMode}\`）。`;
       }
     }
   }
@@ -193,7 +212,7 @@ async function main() {
     return emit('', userBadge);
   }
 
-  const critBadge = badgesEnabled
+  const critBadge = effCfg.userBadgesEnabled !== false
     ? `> 🚨 **Session Handoff**：${decision.reasons[0] || '突破危险线'}（${decision.triggerKind === 'auto_critical' ? '本轮原子步完成后自动接力' : '本轮原子步完成后询问确认'}）。`
     : '';
   persistState({
@@ -210,8 +229,21 @@ async function main() {
     ...(critBadge ? { lastBadgeKey: `crit:${decision.crossedCriticalTier ?? 'delta'}` } : {}),
   });
 
-  const cwd = String(input?.cwd || '').trim();
-  return emit(buildCriticalMessage({ conversationId, decision, cwd }), critBadge);
+  let anchoredGoal = lineage.rootGoal || '';
+  if (!anchoredGoal) {
+    const goalCtx = extractUserGoalContextFromTranscript(input?.transcriptPath, lineage.rootConversationId || conversationId);
+    anchoredGoal = goalCtx.originRequest || '';
+  }
+  return emit(
+    buildCriticalMessage({
+      conversationId,
+      decision,
+      cwd,
+      rootGoal: anchoredGoal,
+      pinnedConstraints: lineage.pinnedConstraints,
+    }),
+    critBadge
+  );
 }
 
 main().catch(() => {

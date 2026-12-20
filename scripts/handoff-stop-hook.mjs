@@ -1,9 +1,11 @@
 import {
   detectPendingUserDecisionFromTranscript,
   evaluateHandoffDecision,
+  extractUserGoalContextFromTranscript,
   getConversationMetrics,
   loadConfig,
   readPendingState,
+  resolveEffectiveConfig,
   resolveRelayLineage,
   writePendingState,
 } from '../lib/common.mjs';
@@ -24,24 +26,42 @@ function continueWith(reason) {
   process.stdout.write(JSON.stringify({ decision: 'continue', reason }));
 }
 
-function buildAutoStopReason({ conversationId, decision, cwd, artifactDirectoryPath }) {
+function formatGoalAnchorBlock({ rootGoal, pinnedConstraints, recentUserDirectives }) {
+  const lines = [];
+  if (rootGoal) {
+    lines.push(`已锚定原始目标（严禁用本轮局部子任务覆盖）：${rootGoal}`);
+  }
+  if (Array.isArray(pinnedConstraints) && pinnedConstraints.length > 0) {
+    lines.push(`跨轮硬性约束（第 5 节必须保留）：${pinnedConstraints.slice(0, 6).join('；')}`);
+  }
+  if (Array.isArray(recentUserDirectives) && recentUserDirectives.length > 0) {
+    lines.push(`近期用户修正/补充：${recentUserDirectives.join(' / ')}`);
+  }
+  return lines;
+}
+
+function buildAutoStopReason({ conversationId, decision, cwd, artifactDirectoryPath, rootGoal, pinnedConstraints, recentUserDirectives }) {
   const cwdPart = cwd ? `, cwd: "${cwd}"` : '';
   const artPart = artifactDirectoryPath ? `, artifactDirectoryPath: "${artifactDirectoryPath}"` : '';
+  const anchorLines = formatGoalAnchorBlock({ rootGoal, pinnedConstraints, recentUserDirectives });
   return [
     '<session-handoff-auto>',
     `本轮已收尾且空闲，已触发自动阶段交接（${decision.metricShort}；${decision.reasons.join('；')}）。`,
+    ...anchorLines,
     '执行要求：',
     '1. 若你刚才回复末尾正在向用户提出待拍板的业务问题、补充信息请求，或处于 Plan Mode 待审批状态 → 本轮不要交接，只回复 1 句说明「交接已延后至决策完成后」即结束。',
     '2. 否则立即进入「仅交接」模式（不再改文件/提交/跑命令）：',
-    '   - 按 session-handoff Skill 的 6 段式模板提炼高密度上下文（800-1500 字，含精确绝对路径、已验证结果、未完成事项与第一步动作）。',
+    '   - 按 session-handoff Skill 的 6 段式模板提炼高密度上下文（800-1500 字，严禁泛化措辞如「相关文件/继续优化」）：',
+    '     * 第 1 节拆出 `- 原始目标：`（含验收标准/完成定义）与 `- 当前阶段：`；',
+    '     * 第 2–5 节写明精确绝对路径、commit/Issue ID、已拍板决策与已否决方案、已验证/未验证边界及硬红线。',
     `   - 只调用一次 create_handoff_conversation（sourceConversationId: "${conversationId}"${cwdPart}${artPart}, triggerReason: "${decision.triggerKind}"）。`,
-    '   - 若本轮任务已全部完结无后续自动执行项，传 startMode: "standby"（避免新窗空转执行）；若仍有未完任务/无人值守计划需新窗立即接续，传 startMode: "continue"。',
+    '   - 若本轮任务已全部完结无后续自动执行项，传 startMode: "standby"（新窗将展示精炼接收卡片与可选下一步并待命）；若仍有未完任务/无人值守计划需新窗立即接续，传 startMode: "continue"。',
     '   - 工具返回 HANDOFF_COMPLETE 后立即停止，仅回复新会话链接、接力轮数与 1 句状态（原对话已锁定）。',
     '</session-handoff-auto>',
   ].join('\n');
 }
 
-function buildAskStopReason({ conversationId, decision, config, cwd, artifactDirectoryPath }) {
+function buildAskStopReason({ conversationId, decision, config, cwd, artifactDirectoryPath, rootGoal, pinnedConstraints, recentUserDirectives }) {
   const opt1 = '(Recommended) 整理交接并开启同项目新对话';
   const opt2 = `忽略本次（上下文再涨 +${config.contextEscalationPct}% 或 +${config.cooldownSteps} 步后再提醒）`;
   const opt3 = '本会话不再提醒（做完后我再手动喊交接）';
@@ -50,14 +70,16 @@ function buildAskStopReason({ conversationId, decision, config, cwd, artifactDir
     : '';
   const cwdPart = cwd ? `, cwd: "${cwd}"` : '';
   const artPart = artifactDirectoryPath ? `, artifactDirectoryPath: "${artifactDirectoryPath}"` : '';
+  const anchorLines = formatGoalAnchorBlock({ rootGoal, pinnedConstraints, recentUserDirectives });
   return [
     '<session-handoff-alert>',
     `本轮已收尾且空闲，触发阶段交接提醒${blockNote}（${decision.metricShort}；${decision.reasons.join('；')}）。`,
+    ...anchorLines,
     '1. 若刚才回复末尾有待用户确认的业务问题或处于 Plan Mode 待审批，不要询问交接，1 句说明延后即结束。',
     '2. 否则单独发起一次只含以下 1 个问题的 ask_question（若无 ask_question 工具则输出 1 行极简询问）：',
     `   - question: "阶段交接提醒（${decision.metricShort}），请选择后续动作："`,
     `   - options: ["${opt1}", "${opt2}", "${opt3}"]`,
-    `3. 用户选第 1 项 → 仅调用一次 create_handoff_conversation（sourceConversationId: "${conversationId}"${cwdPart}${artPart}, triggerReason: "ask", startMode: "standby" 或未完任务时 "continue"），返回即停。`,
+    `3. 用户选第 1 项 → 仅调用一次 create_handoff_conversation（sourceConversationId: "${conversationId}"${cwdPart}${artPart}, triggerReason: "ask", startMode: "standby" 或未完任务时 "continue"；第 1 节拆出原始目标与当前阶段，保留验收标准/已否决方案/精确锚点），返回即停。`,
     `4. 选第 2 项 → 调用 handoff_configure({ snoozeConversationId: "${conversationId}", snoozeSteps: ${config.cooldownSteps} }) 后结束。`,
     `5. 选第 3 项 → 调用 handoff_configure({ muteConversationId: "${conversationId}" }) 后结束。`,
     '未经确认严禁调用 create_handoff_conversation。',
@@ -96,14 +118,21 @@ async function main() {
   const metrics = await getConversationMetrics(conversationId);
   if (metrics.isSubagent) return allowStop();
 
+  const cwd = String(input?.cwd || '').trim() || metrics.workspacePath || '';
+  const { config: effCfg } = resolveEffectiveConfig(config, {
+    cwd,
+    workspaceUri: metrics.workspaceUri,
+  });
+  if (!effCfg.enabled || effCfg.handoffMode === 'off') return allowStop();
+
   const state = readPendingState(conversationId);
   const trajectorySteps = metrics.matched && Number(metrics.rawStepCount) > 0
     ? Number(metrics.rawStepCount)
     : Number(state?.lastSeenTrajectorySteps || state?.lastAlertTrajectoryStep || 0);
-  const lineage = resolveRelayLineage(conversationId, metrics.title || '', config);
+  const lineage = resolveRelayLineage(conversationId, metrics.title || '', effCfg);
 
   const decision = evaluateHandoffDecision({
-    config,
+    config: effCfg,
     metrics,
     state,
     snoozeInfo,
@@ -131,7 +160,7 @@ async function main() {
   if (!decision.shouldTrigger) return allowStop();
 
   // 自动接力达到轮数上限或间隔不足时：仅在跨入危险阶梯线时转人工询问，其余静默避免反复打断
-  if (config.handoffMode === 'auto' && decision.autoBlockedReason && decision.crossedCriticalTier === null) {
+  if (effCfg.handoffMode === 'auto' && decision.autoBlockedReason && decision.crossedCriticalTier === null) {
     try {
       writePendingState(conversationId, {
         ...state,
@@ -176,12 +205,30 @@ async function main() {
     // ignore state persistence failure
   }
 
-  const cwd = String(input?.cwd || '').trim();
-  const artifactDirectoryPath = String(input?.artifactDirectoryPath || '').trim();
-  if (decision.triggerKind === 'auto_soft' || decision.triggerKind === 'auto_critical') {
-    return continueWith(buildAutoStopReason({ conversationId, decision, cwd, artifactDirectoryPath }));
+  // 零幻觉目标锚点：读取原会话（及根会话，当链级 rootGoal 为空时）真实用户诉求
+  const curGoalCtx = extractUserGoalContextFromTranscript(input?.transcriptPath, conversationId);
+  let rootGoal = lineage.rootGoal || '';
+  if (!rootGoal) {
+    if (lineage.rootConversationId && lineage.rootConversationId !== conversationId) {
+      rootGoal = extractUserGoalContextFromTranscript('', lineage.rootConversationId).originRequest || '';
+    }
+    if (!rootGoal) rootGoal = curGoalCtx.originRequest || '';
   }
-  return continueWith(buildAskStopReason({ conversationId, decision, config, cwd, artifactDirectoryPath }));
+  const artifactDirectoryPath = String(input?.artifactDirectoryPath || '').trim();
+  const promptArgs = {
+    conversationId,
+    decision,
+    config: effCfg,
+    cwd,
+    artifactDirectoryPath,
+    rootGoal,
+    pinnedConstraints: lineage.pinnedConstraints,
+    recentUserDirectives: curGoalCtx.recentUserDirectives,
+  };
+  if (decision.triggerKind === 'auto_soft' || decision.triggerKind === 'auto_critical') {
+    return continueWith(buildAutoStopReason(promptArgs));
+  }
+  return continueWith(buildAskStopReason(promptArgs));
 }
 
 main().catch(() => {

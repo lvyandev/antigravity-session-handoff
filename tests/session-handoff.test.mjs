@@ -19,9 +19,14 @@ import { fileURLToPath } from 'node:url';
 import {
   acquireHandoffLock,
   collectArtifactFiles,
+  collectGitSnapshot,
   DEFAULT_CONFIG,
   detectPendingUserDecisionFromTranscript,
   evaluateHandoffDecision,
+  evaluateSummaryQuality,
+  extractPinnedConstraintsFromSummary,
+  extractRootGoalFromSummary,
+  extractUserGoalContextFromTranscript,
   formatRelayTitle,
   getConversationMetrics,
   loadChains,
@@ -31,11 +36,17 @@ import {
   readPendingState,
   readUsageMonitorLedgerSession,
   recordChainEntry,
+  redactSensitiveText,
+  resolveCloudSyncTarget,
+  resolveEffectiveConfig,
   resolveLockedMarkerPath,
   resolveModelCandidates,
   resolveRelayLineage,
   saveConfig,
+  searchCloudHandoffs,
   stripRelayPrefix,
+  syncHandoffToCloud,
+  truncateSmartMarkdown,
   writePendingState,
 } from '../lib/common.mjs';
 
@@ -129,17 +140,18 @@ function runHook(scriptPath, payload, env) {
 function makeSummary(extra = '') {
   return [
     '## 1. 目标与背景',
-    '- 完成 session-handoff v2.0 升级，支持默认自动接力、主会话 SQLite 直读、硬锁与模型继承。',
+    '- **原始目标**：完成 session-handoff v2.2 升级，支持默认自动接力、主会话 SQLite 直读、硬锁与模型继承，验收标准为全部测试通过且真实读回生效。',
+    '- **当前阶段**：核心代码与单测待验收。',
     '## 2. 已完成成果与关键文件',
-    '- 已修改 `/tmp/example/lib/common.mjs`、`/tmp/example/scripts/handoff-stop-hook.mjs` 与 MCP 服务端。',
+    '- 已修改 `/tmp/example/lib/common.mjs`、`/tmp/example/scripts/handoff-stop-hook.mjs` 与 `/tmp/example/server/handoff-mcp.mjs`。',
     '## 3. 真实验证结果',
-    '- 所有单元测试与 Mock ConversationService 集成测试均通过。',
+    '- 所有单元测试与 Mock ConversationService 集成测试均通过；未覆盖真实 Windows 环境。',
     '## 4. 未完成事项与阻塞点',
     '- 待同步到已安装插件目录并在真实窗口验证一次。',
     '## 5. 关键约束与避坑',
     '- 不要把子代理步数和费用计入主会话触发条件。',
     '## 6. 新会话第一步动作',
-    '- 核对当前工作区状态后继续验收。',
+    '- 核对 `/tmp/example/lib/common.mjs` 与当前工作区状态后继续验收。',
     extra,
   ].join('\n');
 }
@@ -839,7 +851,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.1.0');
+        assert.equal(responses[0].result.serverInfo.version, '2.2.0');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
@@ -855,6 +867,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.equal(created.rootConversationId, 'src-1');
         assert.equal(created.startMode, 'standby');
         assert.match(created.startModeNote, /待命模式/);
+        assert.match(created.startModeNote, /待办清单/);
         assert.equal(created.resolvedModel, 'gemini-4-helium');
         assert.equal(created.modelFallbackUsed, true);
         assert.equal(created.sourceLocked, true);
@@ -863,6 +876,8 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.deepEqual(created.annotationsInherited.sort(), ['conversationGroupId', 'pinned', 'starred']);
         assert.equal(created.gitSnapshot.branch, 'main');
         assert.equal(created.gitSnapshot.dirtyCount, 1);
+        assert.ok(created.gitSnapshot.changedFiles.some((f) => f.includes('b.txt')));
+        assert.ok(created.gitSnapshot.recentCommits.some((c) => c.includes('init')));
 
         // Verify source conversation was marked [已交接] + handed-off on handoff (and later restored by reopen #13)
         const markCall = mockLs.calls.find(
@@ -874,7 +889,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.ok(markCall, 'expected UpdateConversation marking source title with [已交接]');
         assert.ok(markCall.body.annotations.tags.includes('handed-off'));
 
-        // Verify Phase 2 prompt has standby wording, artifact list & no orphan archive files
+        // Verify Phase 2 prompt has standby card wording, R1 anchored section, artifact list & no orphan archive files
         const createCall = mockLs.calls.find(
           (c) =>
             c.method === 'CreateConversation' &&
@@ -883,6 +898,8 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         );
         assert.ok(createCall, 'expected fallback CreateConversation call for Phase 2');
         assert.match(createCall.body.prompt[0].text, /不要调用任何工具/);
+        assert.match(createCall.body.prompt[0].text, /交接接收卡片/);
+        assert.match(createCall.body.prompt[0].text, /链级锚定目标/);
         assert.match(createCall.body.prompt[0].text, /audit_report\.md/);
         assert.ok(createCall.body.tags.includes('handoff'));
         assert.ok(createCall.body.tags.includes('work-item'));
@@ -910,11 +927,12 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.equal(responses[8].result.isError, true);
         assert.match(responses[8].result.content[0].text, /AUTO_RELAY_LIMIT_REACHED/);
 
-        // Round 2 inherited anchored goal, pinned constraints, and prevArchivePath
+        // Round 2 inherited anchored goal, explicit + auto-extracted pinned constraints, and prevArchivePath
         const r2 = JSON.parse(responses[10].result.content[0].text);
         assert.equal(r2.relayRound, 2);
         assert.equal(r2.rootConversationId, 'src-1');
-        assert.deepEqual(r2.pinnedConstraints, ['Issue #1414 必须补测试']);
+        assert.ok(r2.pinnedConstraints.includes('Issue #1414 必须补测试'));
+        assert.ok(r2.pinnedConstraints.some((c) => c.includes('不要把子代理步数')));
         const r2Call = mockLs.calls.find((c) => c.method === 'CreateConversation' && c.body.title === '接力#2：Phase 3');
         assert.match(r2Call.body.prompt[0].text, /链级锚定目标/);
         assert.match(r2Call.body.prompt[0].text, /Issue #1414 必须补测试/);
@@ -932,6 +950,245 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.ok(reopened.config.snoozed['src-1']?.untilLlmStep > 30);
         assert.equal(mockLs.convs.get('src-1').annotations.title, 'Original Task');
         assert.ok(!mockLs.convs.get('src-1').annotations.tags.includes('handed-off'));
+      });
+    } finally {
+      await mockLs.close();
+    }
+  });
+});
+
+describe('v2.2 transcript grounding, rootGoal truncation, quality gate, projectOverrides & cloudSync', () => {
+  it('parses real Antigravity transcript schema (MODEL/PLANNER_RESPONSE & USER_EXPLICIT/USER_INPUT) with redaction', () =>
+    withTempEnv(({ dir }) => {
+      const trPath = join(dir, 'real-transcript.jsonl');
+      const lines = [
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n# 阶段工作交接上下文\n- 旧交接\n</USER_REQUEST>' }),
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n继续\n</USER_REQUEST>' }),
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n请系统盘点 mir-crystal 遥测 API 缺口，严禁暴露 token=sk-1234567890abcdefghijklmnop\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>' }),
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n只做 Batch 1 客户端部分并合入 dev\n</USER_REQUEST>' }),
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n注意不要触碰 guild-social-p2 worktree\n</USER_REQUEST>' }),
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: '方案已整理完成，请问先推进哪一项？' }),
+      ];
+      writeFileSync(trPath, `${lines.join('\n')}\n`, 'utf8');
+
+      // Real MODEL/PLANNER_RESPONSE pending question MUST be detected
+      assert.equal(detectPendingUserDecisionFromTranscript(trPath).pending, true);
+      assert.equal(detectPendingUserDecisionFromTranscript(trPath).reason, 'pending_user_decision');
+
+      const goalCtx = extractUserGoalContextFromTranscript(trPath);
+      assert.match(goalCtx.originRequest, /mir-crystal 遥测 API 缺口/);
+      assert.ok(!goalCtx.originRequest.includes('sk-1234567890'), 'secret must be redacted');
+      assert.match(goalCtx.originRequest, /\[REDACTED_API_KEY\]/);
+      assert.equal(goalCtx.recentUserDirectives.length, 2);
+      assert.match(goalCtx.recentUserDirectives[0], /Batch 1/);
+      assert.match(goalCtx.recentUserDirectives[1], /guild-social-p2/);
+    }));
+
+  it('extracts clean rootGoal skipping volatile stage lines, repairs markdown, and auto-extracts hard constraints', () => {
+    const md = [
+      '## 1. 目标与背景',
+      '- **原始目标**：完成 `mir-crystal` 遥测 API 审计与分批补齐；严格保证零服务端改动。',
+      '- **当前阶段**：Batch 1 已完成等待下一步。',
+      '## 5. 关键约束与避坑',
+      '- 严禁在公开仓提交私有策略路径 `/Users/alice/field-steward`。',
+      '- Issue #1426 未合入 main 前不得关闭。',
+      '- 普通背景备注。',
+    ].join('\n');
+    const goal = extractRootGoalFromSummary(md);
+    assert.ok(!goal.includes('当前阶段'), 'volatile stage line must not pollute rootGoal');
+    assert.match(goal, /mir-crystal/);
+
+    const truncated = truncateSmartMarkdown('这是一段非常长的目标说明包含 `unclosed_code 和 **加粗未闭合 以及更多后续细节。第二句完整收尾在这里。', 48);
+    const ticks = (truncated.match(/`/g) || []).length;
+    const bolds = (truncated.match(/\*\*/g) || []).length;
+    assert.equal(ticks % 2, 0, 'unpaired backtick must be cleaned');
+    assert.equal(bolds % 2, 0, 'unpaired bold markers must be cleaned');
+
+    const constraints = extractPinnedConstraintsFromSummary(md);
+    assert.equal(constraints.length, 2);
+    assert.ok(constraints.some((c) => c.includes('严禁')));
+    assert.ok(constraints.some((c) => c.includes('#1426')));
+  });
+
+  it('enforces summary quality gate once on soft/manual while never blocking auto_critical', () => {
+    const vague = [
+      '## 1. 目标与背景',
+      '- 继续优化。',
+      '## 2. 已完成成果与关键文件',
+      '- 改了相关文件。',
+      '## 4. 未完成事项与阻塞点',
+      '- 待补充。',
+      '## 6. 新会话第一步动作',
+      '- 进一步优化。',
+    ].join('\n');
+    const first = evaluateSummaryQuality(vague, { triggerReason: 'auto_soft', retryCount: 0 });
+    assert.equal(first.shouldReject, true);
+    assert.ok(first.issues.length >= 2);
+
+    const retry = evaluateSummaryQuality(vague, { triggerReason: 'auto_soft', retryCount: 1 });
+    assert.equal(retry.shouldReject, false);
+
+    const crit = evaluateSummaryQuality(vague, { triggerReason: 'auto_critical', retryCount: 0 });
+    assert.equal(crit.shouldReject, false);
+
+    const good = evaluateSummaryQuality(makeSummary(), { triggerReason: 'auto_soft', retryCount: 0 });
+    assert.equal(good.ok, true);
+    assert.equal(good.shouldReject, false);
+  });
+
+  it('applies projectOverrides by priority (projectId > cwdPrefix > basename) and reads workspaceUri in Stop hook', () =>
+    withTempEnv(({ dbPath, env }) => {
+      const cfg = saveConfig({
+        contextPctThreshold: 55,
+        projectOverrides: {
+          'proj-explicit': { contextPctThreshold: 70 },
+          '/tmp/work/big-repo': { contextPctThreshold: 65, handoffMode: 'ask' },
+          'big-repo': { contextPctThreshold: 60 },
+        },
+      }, env);
+      assert.equal(resolveEffectiveConfig(cfg, { projectId: 'proj-explicit', cwd: '/tmp/work/big-repo' }).config.contextPctThreshold, 70);
+      assert.equal(resolveEffectiveConfig(cfg, { cwd: '/tmp/work/big-repo/sub' }).matchedBy, 'cwdPrefix');
+      assert.equal(resolveEffectiveConfig(cfg, { cwd: '/tmp/work/big-repo/sub' }).config.handoffMode, 'ask');
+      assert.equal(resolveEffectiveConfig(cfg, { cwd: '/other/big-repo' }).matchedBy, 'basename');
+      assert.equal(resolveEffectiveConfig(cfg, { cwd: '/other/big-repo' }).config.contextPctThreshold, 60);
+
+      // Delete one override key cleanly
+      const afterDel = saveConfig({ projectOverrides: { 'proj-explicit': null } }, env);
+      assert.equal(afterDel.projectOverrides['proj-explicit'], undefined);
+      assert.ok(afterDel.projectOverrides['big-repo']);
+
+      // Stop hook reads workspaceUri from SQLite without needing cwd in input
+      const now = Date.now();
+      createSampleLedger(
+        dbPath,
+        [{ id: 'ov-1', stepCount: 20, updatedAtMs: now, meta: { rawStepCount: 40, workspaceUri: 'file:///tmp/work/big-repo' } }],
+        [{ cascadeId: 'ov-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } }]
+      );
+      // 60% < 65% override threshold -> must stay silent!
+      const stopSilent = runHook(STOP_HOOK, { conversationId: 'ov-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true }, env);
+      assert.deepEqual(stopSilent, {});
+    }));
+
+  it('redacts secrets, isolates personal vs work domains, rejects sensitive paths, and syncs via Streamable HTTP MCP', async () => {
+    const red = redactSensitiveText('token=sk-1234567890abcdefghijklmnop pwd=mySuperSecret123 path=/Users/alice/repo/a.js', { normalizeHome: true, homeDir: '/Users/alice' });
+    assert.ok(!red.includes('sk-1234567890'));
+    assert.ok(!red.includes('mySuperSecret123'));
+    assert.ok(red.includes('~/repo/a.js'));
+
+    assert.equal(resolveCloudSyncTarget({ cwd: '/Users/alice/.secure/secrets', homeDir: '/Users/alice' }).allowed, false);
+    const workTgt = resolveCloudSyncTarget({ cwd: '/Users/alice/Workspace/client-app', homeDir: '/Users/alice' });
+    assert.equal(workTgt.allowed, true);
+    assert.equal(workTgt.domain, 'work');
+    assert.equal(workTgt.projectId, 'work/client-app');
+    const persTgt = resolveCloudSyncTarget({ cwd: '/Users/alice/dev-brain', originSlug: 'lvyandev/dev-brain', homeDir: '/Users/alice' });
+    assert.equal(persTgt.domain, 'personal');
+    assert.equal(persTgt.projectId, 'lvyandev/dev-brain');
+
+    const stored = [];
+    const srv = createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        assert.equal(req.headers.authorization, 'Bearer test-key-file');
+        const toolName = body.params?.name;
+        const args = body.params?.arguments || {};
+        if (toolName === 'memory_write') {
+          const item = { id: 900 + stored.length, ...args, created_at: new Date().toISOString() };
+          stored.push(item);
+          res.setHeader('Content-Type', 'text/event-stream');
+          res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify({ id: item.id }) }] } })}\n\n`);
+          return;
+        }
+        if (toolName === 'memory_search') {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify({ results: stored.filter((s) => s.domain === args.domain) }) }] } }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end('{}');
+      });
+    });
+
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      await withTempEnv(async ({ dir }) => {
+        const keyFile = join(dir, 'gateway-key');
+        writeFileSync(keyFile, 'test-key-file\n', 'utf8');
+        const cs = {
+          enabled: true,
+          endpoint: `http://127.0.0.1:${srv.address().port}/mcp/dev-brain`,
+          tokenFile: keyFile,
+          deviceLabel: 'test-mac',
+          defaultDomain: 'personal',
+          autoSync: true,
+          timeoutMs: 3000,
+          projectMap: {},
+        };
+
+        const syncRes = await syncHandoffToCloud({
+          cloudSync: cs,
+          cwd: '/Users/alice/Workspace/corp-app',
+          title: '接力#1：Corp Task',
+          relayRound: 1,
+          rootConversationId: 'r-1',
+          newConversationId: 'n-1',
+          rootGoal: 'Fix auth with token=sk-9999999999abcdefghijklmnop',
+          summaryMarkdown: makeSummary(),
+          startMode: 'standby',
+          homeDir: '/Users/alice',
+        });
+        assert.equal(syncRes.synced, true);
+        assert.equal(syncRes.domain, 'work');
+        assert.equal(syncRes.projectId, 'work/corp-app');
+        assert.ok(!stored[0].content.includes('sk-9999999999'));
+
+        const foundWork = await searchCloudHandoffs({ cloudSync: cs, domain: 'work', limit: 5, homeDir: '/Users/alice' });
+        assert.equal(foundWork.available, true);
+        assert.equal(foundWork.items.length, 1);
+        assert.equal(foundWork.items[0].sourceDevice, 'test-mac');
+
+        const foundPersonal = await searchCloudHandoffs({ cloudSync: cs, domain: 'personal', limit: 5, homeDir: '/Users/alice' });
+        assert.equal(foundPersonal.items.length, 0, 'personal domain must never see work handoffs');
+      });
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it('rejects vague summary once via MCP and passes on retry with qualityWarnings cleared', async () => {
+    const mockLs = await startMockLs();
+    try {
+      await withTempEnv(async ({ env }) => {
+        const mcpEnv = {
+          ...env,
+          ANTIGRAVITY_LS_ADDRESS: mockLs.address,
+          ANTIGRAVITY_CSRF_TOKEN: mockLs.csrfToken,
+        };
+        const vague = [
+          '## 1. 目标与背景',
+          '- 继续优化这个项目里的各种模块与功能，让整体体验更加稳定可靠，具体目标待补充。',
+          '## 2. 已完成成果与关键文件',
+          '- 修改了相关文件并调整了部分逻辑，整理好了主要改动内容等待下一轮继续完善。',
+          '## 4. 未完成事项与阻塞点',
+          '- 待补充更多细节。',
+          '## 6. 新会话第一步动作',
+          '- 继续优化并查看相关情况。',
+        ].join('\n');
+
+        const responses = await callMcpBatch(
+          [
+            { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Vague', summaryMarkdown: vague, sourceConversationId: 'v-1', triggerReason: 'auto_soft' } } },
+            { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Vague Retry', summaryMarkdown: vague, sourceConversationId: 'v-1', triggerReason: 'auto_soft' } } },
+          ],
+          mcpEnv
+        );
+        assert.equal(responses[0].result.isError, true);
+        assert.match(responses[0].result.content[0].text, /SUMMARY_QUALITY_CHECK_FAILED/);
+        assert.equal(responses[1].result.isError, false);
+        const created = JSON.parse(responses[1].result.content[0].text);
+        assert.ok(created.conversationId);
+        assert.equal(readPendingState('v-1', env).summaryRejectCount, 0);
       });
     } finally {
       await mockLs.close();
