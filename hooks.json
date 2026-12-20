@@ -3,8 +3,27 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node ./scripts/handoff-hook.mjs",
+        "command": "node --no-warnings ./scripts/handoff-hook.mjs",
         "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node --no-warnings ./scripts/handoff-stop-hook.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings ./scripts/handoff-pretool-hook.mjs",
+            "timeout": 3
+          }
+        ]
       }
     ]
   }

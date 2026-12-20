@@ -1,29 +1,51 @@
+import { randomUUID } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   acquireHandoffLock,
-  atomicWriteJson,
   callConversationService,
+  collectGitSnapshot,
+  evaluateHandoffDecision,
+  formatRelayTitle,
+  getConversationMetrics,
+  loadChains,
   loadConfig,
+  parseHandoffHeader,
   pruneHandoffArchives,
-  queryUsageMonitorSessionFallback,
   readJsonSafe,
   readPendingState,
-  readUsageMonitorSnapshot,
+  recordChainEntry,
   resolveHandoffsDir,
+  resolveModelCandidates,
   resolvePendingState,
+  resolveRelayLineage,
   saveConfig,
+  stripRelayPrefix,
 } from '../lib/common.mjs';
+
+export { formatRelayTitle, stripRelayPrefix };
 
 const STOP_DIRECTIVE =
   'HANDOFF_COMPLETE：原对话已锁定。立即停止本轮——不得再调用任何工具、不得继续执行原任务（不改文件/不提交/不跑命令/不再次交接）；仅用 1-2 句向用户给出新会话链接后结束回复。';
+
+const MIN_SUMMARY_CHARS = 120;
+const EXPECTED_SECTION_PATTERNS = [
+  ['1. 目标与背景', /目标|背景/],
+  ['2. 已完成成果与关键文件', /已完成|成果|关键文件/],
+  ['3. 真实验证结果', /验证|测试|读回/],
+  ['4. 未完成事项与阻塞点', /未完成|待办|阻塞/],
+  ['5. 关键约束与避坑', /约束|避坑|红线/],
+  ['6. 新会话第一步动作', /第一步|下一步/],
+];
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const PLUGIN_MANIFEST_PATH = join(PLUGIN_ROOT, 'plugin.json');
@@ -40,14 +62,14 @@ function readServerVersion() {
   const manifest = readJsonSafe(PLUGIN_MANIFEST_PATH, null);
   return typeof manifest?.version === 'string' && manifest.version.trim()
     ? manifest.version.trim()
-    : '1.0.0';
+    : '2.0.0';
 }
 
 const TOOLS = [
   {
     name: 'handoff_status',
     description:
-      'Inspect current session-handoff thresholds, snooze state, usage-monitor live metrics, and ConversationService metadata.',
+      'Inspect session-handoff v2 config, auto-relay safeguards, main-conversation SQLite metrics (excluding subagents), relay lineage, unified trigger decision, and ConversationService metadata.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -62,46 +84,80 @@ const TOOLS = [
   {
     name: 'handoff_configure',
     description:
-      'Update session-handoff thresholds, enable/disable reminders, change defaultModel, or snooze reminders for a conversation.',
+      'Update session-handoff mode (auto/ask/off), thresholds, stepped critical tiers, safeguards, model inheritance, hard lock, or snooze/mute/reopen a conversation.',
     inputSchema: {
       type: 'object',
       properties: {
-        enabled: { type: 'boolean', description: 'Enable or disable PreInvocation handoff reminders.' },
+        enabled: { type: 'boolean', description: 'Enable or disable automatic handoff hooks.' },
+        handoffMode: {
+          type: 'string',
+          enum: ['auto', 'ask', 'off'],
+          description: 'Handoff behavior: "auto" (default, relay automatically on clean turn end), "ask" (prompt via ask_question), or "off".',
+        },
+        hardLockOnHandoff: {
+          type: 'boolean',
+          description: 'Enforce PreToolUse hard lock on handed-off source conversations (default true).',
+        },
         contextPctThreshold: {
           type: 'number',
-          description: 'Context window percentage threshold (10-95).',
+          description: 'Soft main-conversation context window percentage threshold (10-95, default 55).',
         },
         stepCountThreshold: {
           type: 'integer',
-          description: 'Conversation step count threshold (10-5000).',
+          description: 'Main-conversation LLM step count threshold excluding subagents (10-5000, default 120).',
         },
         costUsdThreshold: {
           type: 'number',
-          description: 'Session estimated cost threshold in USD (1-1000).',
+          description: 'Main-conversation estimated cost threshold in USD (1-1000, default 15; only active when costTriggerEnabled is true).',
+        },
+        costTriggerEnabled: {
+          type: 'boolean',
+          description: 'Whether costUsdThreshold can trigger handoffs when main-only cost is available (default false).',
         },
         cooldownSteps: {
           type: 'integer',
-          description: 'Minimum steps between repeated reminders (5-1000).',
+          description: 'Minimum steps between repeated reminders/snooze window (5-1000, default 60).',
         },
         contextEscalationPct: {
           type: 'number',
-          description: 'Context percentage increase after ignore/snooze that re-triggers reminder early (5-50, default 15).',
+          description: 'Context percentage increase after ignore/snooze that re-triggers early (5-50, default 15).',
         },
         criticalContextPct: {
           type: 'number',
-          description: 'High-water context percentage threshold that breaks cooldown once when crossed (60-98, default 80).',
+          description: 'Legacy first critical tier alias (60-98, default 80).',
+        },
+        criticalContextTiers: {
+          type: 'array',
+          items: { type: 'number' },
+          description: 'Stepped critical context percentage tiers that break cooldown at each new tier (e.g. [80, 88, 93]).',
+        },
+        maxAutoRelayRounds: {
+          type: 'integer',
+          description: 'Maximum consecutive auto-relay rounds before falling back to manual confirmation (1-50, default 5).',
+        },
+        minRelayIntervalSteps: {
+          type: 'integer',
+          description: 'Minimum main-conversation steps required before auto-relay fires again on a relayed conversation (0-500, default 10).',
         },
         archiveRetentionDays: {
           type: 'integer',
-          description: 'Number of days to retain local handoff archive files and debounce state (1-365, default 30).',
+          description: 'Days to retain local handoff markdown archives and state files (1-365, default 30).',
         },
         maxArchiveFiles: {
           type: 'integer',
-          description: 'Maximum number of recent handoff archive files to keep locally (5-500, default 50).',
+          description: 'Maximum recent handoff markdown archives to retain (5-500, default 50).',
         },
         defaultModel: {
           type: 'string',
-          description: 'Default model alias or ID for new handoff conversations (e.g. "pro", "flash").',
+          description: 'Default model for new handoff conversations: "inherit" (default, inherits source model), "pro", "flash", "flash_lite", or explicit model ID.',
+        },
+        inheritAnnotations: {
+          type: 'boolean',
+          description: 'Inherit source conversationGroupId, tags, pinned, and starred flags (default true).',
+        },
+        autoArchiveSource: {
+          type: 'boolean',
+          description: 'Automatically archive the source conversation after handoff (default false).',
         },
         snoozeConversationId: {
           type: 'string',
@@ -113,11 +169,11 @@ const TOOLS = [
         },
         currentSteps: {
           type: 'integer',
-          description: 'Optional current step count baseline when snoozing.',
+          description: 'Optional current trajectory step count baseline when snoozing.',
         },
         muteConversationId: {
           type: 'string',
-          description: 'Conversation ID to mute automatic reminders for until manually triggered or unmuted.',
+          description: 'Conversation ID to mute automatic handoffs/reminders for until manually triggered or unmuted.',
         },
         unmuteConversationId: {
           type: 'string',
@@ -134,22 +190,36 @@ const TOOLS = [
   {
     name: 'create_handoff_conversation',
     description:
-      'Archive a structured handoff summary locally and create a new Antigravity conversation in the same project via ConversationService. ONLY call once, after the user explicitly chose handoff in a standalone ask_question. Idempotent per source conversation: a source that was already handed off returns the existing new conversation instead of creating another. After it returns, the source conversation is locked: STOP immediately, call no more tools, only reply with the link.',
+      'Archive a structured handoff summary locally, persist durable relay lineage, and create a new Antigravity conversation in the same project (inheriting model/group/tags when configured). Triggered automatically by Stop/critical hooks in auto mode, or after user confirmation in ask mode / explicit manual request. Idempotent per source conversation. After returning HANDOFF_COMPLETE, STOP immediately.',
     inputSchema: {
       type: 'object',
       required: ['title', 'summaryMarkdown'],
       properties: {
         title: {
           type: 'string',
-          description: 'Concise topic title for the new conversation WITHOUT any "接力" prefix; the server automatically prepends the relay round, e.g. "接力#3：<title>".',
+          description: 'Concise topic title WITHOUT any "接力" prefix; the server automatically prepends "接力#N：".',
         },
         summaryMarkdown: {
           type: 'string',
-          description: 'Structured Markdown handoff summary (goal, completed work, verified results, pending items, pitfalls, first next step).',
+          description: 'Structured 6-section Markdown handoff summary (min 120 chars: goal, completed work, verified results, pending items, pitfalls, first next step).',
         },
         sourceConversationId: {
           type: 'string',
-          description: 'Source conversation ID to link and inherit projectId/environmentId from.',
+          description: 'Source conversation ID to link, lock, and inherit project/environment/model/group from.',
+        },
+        startMode: {
+          type: 'string',
+          enum: ['continue', 'standby'],
+          description: 'How the new conversation starts: "continue" (immediately resume unfinished work/unattended tasks) or "standby" (phase complete; confirm receipt only with no tools). Defaults to "continue".',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional workspace directory to attach a compact read-only Git snapshot (branch, HEAD, dirty/staged counts).',
+        },
+        triggerReason: {
+          type: 'string',
+          enum: ['manual', 'auto_soft', 'auto_critical', 'ask'],
+          description: 'Optional trigger source metadata used for safeguard enforcement and auditing.',
         },
         projectId: {
           type: 'string',
@@ -161,20 +231,24 @@ const TOOLS = [
         },
         model: {
           type: 'string',
-          description: 'Model tier alias ("pro", "flash", "flash_lite") or model ID.',
+          description: 'Model override ("inherit", "pro", "flash", "flash_lite", or explicit model ID). Defaults to config.defaultModel ("inherit").',
         },
         tags: {
           type: 'array',
           items: { type: 'string' },
           description: 'Additional tags attached to the new conversation ("handoff" is always included).',
         },
+        inheritAnnotations: {
+          type: 'boolean',
+          description: 'Override whether to inherit conversationGroupId, tags, pinned, and starred from source.',
+        },
         archiveSource: {
           type: 'boolean',
-          description: 'If true, archive the source conversation via UpdateConversation after creating the new one.',
+          description: 'Override whether to archive the source conversation via UpdateConversation after handoff.',
         },
         force: {
           type: 'boolean',
-          description: 'Create another handoff even if this source was already handed off (only when the user explicitly asks for a second handoff).',
+          description: 'Bypass idempotency / maxAutoRelayRounds safeguard (only when the user explicitly requests it).',
         },
       },
       additionalProperties: false,
@@ -182,7 +256,7 @@ const TOOLS = [
   },
   {
     name: 'list_handoffs',
-    description: 'List recent locally archived handoff summaries.',
+    description: 'List recent locally archived handoff summaries enriched with durable relay chain metadata.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -196,7 +270,7 @@ const TOOLS = [
   },
   {
     name: 'prune_handoffs',
-    description: 'Prune expired or excess local handoff archive files and debounce state according to retention policy.',
+    description: 'Prune expired or excess local handoff markdown archive files, stale state files, and dead lock directories (chains.json lineage is preserved).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -240,86 +314,82 @@ function slugifyTitle(title) {
   return clean || 'handoff';
 }
 
-function parseHandoffHeader(content) {
-  const metaMatch = content.match(/^<!--\s*session-handoff-meta:\s*(\{.*\})\s*-->/m);
-  if (metaMatch) {
-    try {
-      return JSON.parse(metaMatch[1]);
-    } catch {
-      return {};
-    }
+function atomicWriteText(filePath, text) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}`;
+  writeFileSync(tmpPath, text, 'utf8');
+  renameSync(tmpPath, filePath);
+}
+
+function detectMissingSections(summaryMarkdown) {
+  const missing = [];
+  for (const [label, re] of EXPECTED_SECTION_PATTERNS) {
+    if (!re.test(summaryMarkdown)) missing.push(label);
   }
-  return {};
+  return missing;
 }
 
-const RELAY_PREFIX_RE =
-  /^\s*(?:[\[【(（]?\s*接力\s*(?:#|第|R)?\s*\d*\s*(?:轮|棒)?\s*[\]】)）]?\s*[：:·\-—|]?\s*)+/i;
-
-/** 去掉模型可能自带的「接力：/ 接力#2：/ 接力第3轮：」等前缀，只保留主题 */
-export function stripRelayPrefix(title) {
-  const raw = String(title || '').trim();
-  const stripped = raw.replace(RELAY_PREFIX_RE, '').trim();
-  return stripped || raw;
+function isModelValidationError(err) {
+  const status = Number(err?.status || 0);
+  if (status !== 400 && status !== 404 && status !== 422) return false;
+  const msg = String(err?.detail || err?.message || '').toLowerCase();
+  return msg.includes('model') || msg.includes('invalid') || msg.includes('unsupported') || msg.includes('unknown');
 }
 
-export function formatRelayTitle(title, round) {
-  return `接力#${round}：${stripRelayPrefix(title)}`;
-}
-
-function loadArchiveLineage() {
-  const lineage = new Map();
-  const dir = resolveHandoffsDir();
-  if (!existsSync(dir)) return lineage;
-  for (const name of readdirSync(dir)) {
-    if (!name.endsWith('.md')) continue;
-    try {
-      const head = readFileSync(join(dir, name), 'utf8').slice(0, 4096);
-      const meta = parseHandoffHeader(head);
-      const newId = String(meta?.newConversationId || '').trim();
-      if (!newId) continue;
-      const round = Number(meta?.relayRound);
-      lineage.set(newId, {
-        source: String(meta?.sourceConversationId || '').trim(),
-        round: Number.isInteger(round) && round > 0 ? round : null,
-      });
-    } catch {
-      // ignore unreadable archive
-    }
-  }
-  return lineage;
-}
-
-/** 计算来源会话自身的接力轮数（原始会话为 0）：优先读配置记录，其次沿归档链回溯，最后解析标题 */
 export function resolveSourceRelayRound(sourceConversationId, sourceTitle, config) {
-  const sourceId = String(sourceConversationId || '').trim();
-  if (sourceId) {
-    for (const info of Object.values(config?.handedOff || {})) {
-      const r = Number(info?.relayRound);
-      if (info?.newConversationId === sourceId && Number.isInteger(r) && r > 0) return r;
-    }
-    const lineage = loadArchiveLineage();
-    const seen = new Set();
-    let cur = sourceId;
-    let depth = 0;
-    while (cur && !seen.has(cur)) {
-      seen.add(cur);
-      const entry = lineage.get(cur);
-      if (!entry) break;
-      if (entry.round) return entry.round + depth;
-      depth += 1;
-      cur = entry.source;
-    }
-    if (depth > 0) return depth;
-  }
-  const m = String(sourceTitle || '').match(/^\s*接力\s*(?:#|第)\s*(\d+)/);
-  return m ? Number(m[1]) : 0;
+  return resolveRelayLineage(sourceConversationId, sourceTitle, config).sourceRelayRound;
 }
 
-async function createHandoffLocked({ args, title: rawTitle, summaryMarkdown, config, sourceConversationId }) {
+function formatGitSnapshotSection(git) {
+  if (!git) return '';
+  return [
+    '## 环境快照（自动附带）',
+    `- **工作区**: \`${git.cwd}\``,
+    `- **Git**: 分支 \`${git.branch}\` · HEAD \`${git.head}\` · 变更 ${git.changedCount} 项（暂存 ${git.stagedCount} / 未暂存或未跟踪 ${git.dirtyCount}）`,
+  ].join('\n');
+}
+
+async function createConversationWithModelFallback(createBodyBase, modelCandidates) {
+  let lastErr = null;
+  const list = Array.isArray(modelCandidates) && modelCandidates.length > 0 ? modelCandidates : ['pro'];
+  for (let i = 0; i < list.length; i += 1) {
+    const candidate = list[i];
+    try {
+      const resp = await callConversationService('CreateConversation', {
+        ...createBodyBase,
+        model: candidate,
+      });
+      return {
+        resp,
+        resolvedModel: candidate,
+        modelFallbackUsed: i > 0,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (i + 1 < list.length && isModelValidationError(err)) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error('CreateConversation failed with all model candidates');
+}
+
+async function createHandoffLocked({
+  args,
+  title: rawTitle,
+  summaryMarkdown,
+  config,
+  sourceConversationId,
+  startMode,
+  triggerReason,
+}) {
   let projectId = String(args.projectId || '').trim();
   let environmentId = String(args.environmentId || '').trim();
   const explicitProject = Boolean(projectId);
   let sourceTitle = '';
+  let sourceMetaTags = [];
+  let sourceAnnotations = {};
 
   if (sourceConversationId) {
     try {
@@ -329,6 +399,9 @@ async function createHandoffLocked({ args, title: rawTitle, summaryMarkdown, con
       const metaProj = String(srcConv?.metadata?.projectId || '').trim();
       const metaEnv = String(srcConv?.metadata?.environmentId || '').trim();
       sourceTitle = String(srcConv?.annotations?.title || srcConv?.state?.summary || '').trim();
+      sourceMetaTags = Array.isArray(srcConv?.metadata?.tags) ? srcConv.metadata.tags : [];
+      sourceAnnotations =
+        srcConv?.annotations && typeof srcConv.annotations === 'object' ? srcConv.annotations : {};
       if (!explicitProject && metaProj && metaProj !== 'outside-of-project') {
         projectId = metaProj;
         if (!environmentId && metaEnv) {
@@ -336,24 +409,57 @@ async function createHandoffLocked({ args, title: rawTitle, summaryMarkdown, con
         }
       }
     } catch {
-      // 如果来源会话查询失败，允许继续按全局或显式 projectId 创建
+      // 来源查询失败时仍允许按显式 projectId 或全局创建
     }
   }
 
-  // 接力轮数：来源会话所在轮数 + 1；前置在标题开头，侧栏截断时依然可见
-  const relayRound = resolveSourceRelayRound(sourceConversationId, sourceTitle, config) + 1;
+  const lineage = resolveRelayLineage(sourceConversationId, sourceTitle, config);
+  const relayRound = lineage.sourceRelayRound + 1;
+  const rootConversationId = lineage.rootConversationId || sourceConversationId || '';
   const title = formatRelayTitle(rawTitle, relayRound);
+
+  // 自动软交接防线：达到最大自动接力轮数且非 force 时拒绝继续自动接力
+  if (
+    triggerReason === 'auto_soft' &&
+    args.force !== true &&
+    lineage.sourceRelayRound >= config.maxAutoRelayRounds
+  ) {
+    throw new Error(
+      `AUTO_RELAY_LIMIT_REACHED: 当前接力轮数已达上限 (${lineage.sourceRelayRound}/${config.maxAutoRelayRounds})；请转为人工确认或传 force: true。`
+    );
+  }
 
   if (projectId === 'outside-of-project') {
     projectId = '';
     environmentId = '';
   }
 
+  const inheritAnnotations =
+    typeof args.inheritAnnotations === 'boolean'
+      ? args.inheritAnnotations
+      : config.inheritAnnotations !== false;
+
+  const gitSnapshot = args.cwd ? collectGitSnapshot(args.cwd) : null;
+  const gitSection = formatGitSnapshotSection(gitSnapshot);
+  const missingSections = detectMissingSections(summaryMarkdown);
+
+  const state = sourceConversationId ? readPendingState(sourceConversationId) : {};
+  const metrics = sourceConversationId ? await getConversationMetrics(sourceConversationId) : null;
+  const modelCandidates = resolveModelCandidates({
+    requestedModel: args.model,
+    defaultModel: config.defaultModel,
+    lastSeenModelName: state?.lastSeenModelName || '',
+    metrics,
+  });
+  const requestedModel =
+    String(args.model || '').trim() || String(config.defaultModel || 'inherit').trim();
+
   const handoffsDir = resolveHandoffsDir();
   mkdirSync(handoffsDir, { recursive: true });
   const stamp = formatLocalTimestamp();
+  const handoffId = randomUUID().slice(0, 8);
   const slug = slugifyTitle(title);
-  const archiveFilename = `${stamp}-${slug}.md`;
+  const archiveFilename = `${stamp}-${handoffId}-${slug}.md`;
   const archivePath = join(handoffsDir, archiveFilename);
 
   const createdAt = new Date().toISOString();
@@ -362,10 +468,15 @@ async function createHandoffLocked({ args, title: rawTitle, summaryMarkdown, con
     createdAt,
     sourceConversationId: sourceConversationId || null,
     sourceTitle: sourceTitle || null,
+    rootConversationId: rootConversationId || null,
     projectId: projectId || null,
     environmentId: environmentId || null,
     newConversationId: null,
     relayRound,
+    startMode,
+    triggerReason: triggerReason || 'manual',
+    requestedModel,
+    resolvedModel: null,
   };
 
   const renderArchive = (meta) =>
@@ -380,13 +491,13 @@ async function createHandoffLocked({ args, title: rawTitle, summaryMarkdown, con
       ...(meta.newConversationId
         ? [`- **新会话**: [${title}](conversation://${meta.newConversationId})`]
         : []),
+      `- **接力轮数**: #${relayRound}（模式: \`${startMode}\` / 触发: \`${meta.triggerReason}\` / 模型: \`${meta.resolvedModel || meta.requestedModel}\`）`,
       `- **归属项目**: ${meta.projectId || 'outside-of-project'}`,
       '',
       summaryMarkdown,
+      ...(gitSection ? ['', gitSection] : []),
       '',
     ].join('\n');
-
-  writeFileSync(archivePath, renderArchive(metaHeader), 'utf8');
 
   const promptLines = ['# 阶段工作交接上下文', ''];
   if (sourceConversationId) {
@@ -394,13 +505,36 @@ async function createHandoffLocked({ args, title: rawTitle, summaryMarkdown, con
       `- **交接来源会话**: [${sourceTitle || sourceConversationId}](conversation://${sourceConversationId})`
     );
   }
+  promptLines.push(`- **接力轮数**: #${relayRound}`);
   promptLines.push(`- **本地交接归档**: \`${archivePath}\``);
-  promptLines.push('', '---', '', summaryMarkdown, '', '---', '');
-  promptLines.push(
-    '请基于以上交接上下文继续推进后续工作；开始修改前先核对上述关键文件与未完成事项。'
-  );
+  promptLines.push('', '---', '', summaryMarkdown);
+  if (gitSection) {
+    promptLines.push('', gitSection);
+  }
+  promptLines.push('', '---', '');
+  if (startMode === 'standby') {
+    promptLines.push(
+      '【交接归档待命】上一阶段任务已完结。本轮请**不要调用任何工具、不要修改任何文件、不要开始执行任务**，仅用 1 句回复确认已接收交接上下文并等待用户下一步指令。'
+    );
+  } else {
+    promptLines.push(
+      '请基于以上交接上下文立即接续推进后续工作；开始修改前先核对上述关键文件与未完成事项（第 6 节第一步动作）。'
+    );
+  }
 
   const tagSet = new Set(['handoff']);
+  if (inheritAnnotations) {
+    for (const t of sourceMetaTags) {
+      const clean = String(t || '').trim();
+      if (clean) tagSet.add(clean);
+    }
+    if (Array.isArray(sourceAnnotations?.tags)) {
+      for (const t of sourceAnnotations.tags) {
+        const clean = String(t || '').trim();
+        if (clean) tagSet.add(clean);
+      }
+    }
+  }
   if (Array.isArray(args.tags)) {
     for (const t of args.tags) {
       const clean = String(t || '').trim();
@@ -408,30 +542,94 @@ async function createHandoffLocked({ args, title: rawTitle, summaryMarkdown, con
     }
   }
 
-  const createBody = {
+  const createBodyBase = {
     title,
-    model: String(args.model || '').trim() || config.defaultModel || 'pro',
     tags: [...tagSet],
     prompt: [{ text: promptLines.join('\n') }],
   };
   if (projectId) {
-    createBody.projectId = projectId;
+    createBodyBase.projectId = projectId;
     if (environmentId) {
-      createBody.environmentId = environmentId;
+      createBodyBase.environmentId = environmentId;
     }
   }
 
-  const createdResp = await callConversationService('CreateConversation', createBody);
-  const createdConv = createdResp?.conversation || createdResp;
-  const newConversationId = String(createdConv?.id || '').trim();
-  if (!newConversationId) {
-    throw new Error('CreateConversation returned empty conversation ID');
+  // 先写占位归档（确保新会话 prompt 指向真实路径），CreateConversation 失败立即清理防孤儿文件
+  atomicWriteText(archivePath, renderArchive(metaHeader));
+  let createdResp;
+  let resolvedModel;
+  let modelFallbackUsed = false;
+  let newConversationId = '';
+  try {
+    const res = await createConversationWithModelFallback(createBodyBase, modelCandidates);
+    createdResp = res.resp;
+    resolvedModel = res.resolvedModel;
+    modelFallbackUsed = res.modelFallbackUsed;
+    const createdConv = createdResp?.conversation || createdResp;
+    newConversationId = String(createdConv?.id || '').trim();
+    if (!newConversationId) {
+      throw new Error('CreateConversation returned empty conversation ID');
+    }
+  } catch (err) {
+    try {
+      unlinkSync(archivePath);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
   }
 
   metaHeader.newConversationId = newConversationId;
-  writeFileSync(archivePath, renderArchive(metaHeader), 'utf8');
+  metaHeader.resolvedModel = resolvedModel;
+  atomicWriteText(archivePath, renderArchive(metaHeader));
 
-  // 立即锁定来源会话：后续 Hook 会阻止原对话继续执行任务，重复调用也将幂等返回
+  // 持久化独立接力链账本（markdown 归档被轮转清理后不断链）
+  const effectiveRoot = rootConversationId || newConversationId;
+  try {
+    recordChainEntry(newConversationId, {
+      sourceConversationId: sourceConversationId || null,
+      rootConversationId: effectiveRoot,
+      relayRound,
+      title,
+      archivePath,
+      startMode,
+      createdAt,
+    });
+  } catch {
+    // 非阻断
+  }
+
+  // 继承原会话侧栏元数据（group / pinned / starred）
+  const annotationsInherited = [];
+  if (inheritAnnotations && sourceConversationId) {
+    const annPatch = {};
+    if (typeof sourceAnnotations?.conversationGroupId === 'string' && sourceAnnotations.conversationGroupId) {
+      annPatch.conversationGroupId = sourceAnnotations.conversationGroupId;
+      annotationsInherited.push('conversationGroupId');
+    }
+    if (sourceAnnotations?.pinned === true) {
+      annPatch.pinned = true;
+      annotationsInherited.push('pinned');
+    }
+    if (sourceAnnotations?.starred === true) {
+      annPatch.starred = true;
+      annotationsInherited.push('starred');
+    }
+    if (Object.keys(annPatch).length > 0) {
+      try {
+        await callConversationService('UpdateConversation', {
+          conversationId: newConversationId,
+          annotations: annPatch,
+        });
+      } catch {
+        annotationsInherited.length = 0;
+      }
+    }
+  }
+
+  // 立即锁定来源会话（真实回报写入状态）
+  let sourceLocked = false;
+  let sourceLockError = null;
   if (sourceConversationId) {
     try {
       saveConfig({
@@ -440,20 +638,28 @@ async function createHandoffLocked({ args, title: rawTitle, summaryMarkdown, con
             newConversationId,
             title,
             relayRound,
+            rootConversationId: effectiveRoot,
+            startMode,
             archivePath,
             at: new Date().toISOString(),
           },
         },
       });
-    } catch {
-      // 锁定记录失败不阻断交接结果
+      sourceLocked = true;
+    } catch (err) {
+      sourceLocked = false;
+      sourceLockError = err instanceof Error ? err.message : String(err);
     }
     resolvePendingState(sourceConversationId, 'handoff');
   }
 
+  const shouldArchiveSource =
+    typeof args.archiveSource === 'boolean'
+      ? args.archiveSource
+      : config.autoArchiveSource === true;
   let sourceArchived = false;
   let archiveSourceError = null;
-  if (args.archiveSource === true && sourceConversationId) {
+  if (shouldArchiveSource && sourceConversationId) {
     try {
       await callConversationService('UpdateConversation', {
         conversationId: sourceConversationId,
@@ -470,20 +676,30 @@ async function createHandoffLocked({ args, title: rawTitle, summaryMarkdown, con
     const pruneRes = pruneHandoffArchives();
     prunedArchivesCount = pruneRes.removedArchives.length;
   } catch {
-    // 忽略自动清理错误，不影响主交接结果
+    // 忽略自动清理错误
   }
 
   return {
     conversationId: newConversationId,
     title,
     relayRound,
+    rootConversationId: effectiveRoot,
+    startMode,
+    triggerReason: triggerReason || 'manual',
+    requestedModel,
+    resolvedModel,
+    modelFallbackUsed,
     conversationLink: `[${title}](conversation://${newConversationId})`,
     projectId: projectId || 'outside-of-project',
     environmentId: environmentId || null,
     archivePath,
     sourceArchived,
-    sourceLocked: Boolean(sourceConversationId),
+    sourceLocked,
+    ...(annotationsInherited.length > 0 ? { annotationsInherited } : {}),
+    ...(missingSections.length > 0 ? { missingSections } : {}),
+    ...(gitSnapshot ? { gitSnapshot } : {}),
     ...(prunedArchivesCount > 0 ? { prunedArchivesCount } : {}),
+    ...(sourceLockError ? { sourceLockError } : {}),
     ...(archiveSourceError ? { archiveSourceError } : {}),
     directive: STOP_DIRECTIVE,
   };
@@ -494,15 +710,11 @@ async function handleToolCall(name, rawArgs) {
 
   if (name === 'handoff_status') {
     const config = loadConfig();
-    const initialSnap = readUsageMonitorSnapshot('');
+    const metricsAny = await getConversationMetrics('');
     const convId = String(
-      args.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || initialSnap.cascadeId || ''
+      args.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || metricsAny.cascadeId || ''
     ).trim();
-    let snap = readUsageMonitorSnapshot(convId);
-    if (convId && !snap.matched) {
-      const fallbackSnap = queryUsageMonitorSessionFallback(convId);
-      if (fallbackSnap) snap = fallbackSnap;
-    }
+    const metrics = await getConversationMetrics(convId);
 
     let conversation = null;
     let lsError = null;
@@ -513,6 +725,7 @@ async function handleToolCall(name, rawArgs) {
           id: resp?.id || convId,
           projectId: resp?.metadata?.projectId || '',
           environmentId: resp?.metadata?.environmentId || '',
+          parentConversationId: resp?.metadata?.parentConversationId || '',
           title: resp?.annotations?.title || resp?.state?.summary || '',
           runState: resp?.state?.runState || '',
           archived: Boolean(resp?.annotations?.archived),
@@ -522,27 +735,43 @@ async function handleToolCall(name, rawArgs) {
       }
     }
 
-    const triggers = [];
-    if (snap.matched && snap.usedPct >= config.contextPctThreshold) {
-      triggers.push(`contextPct ${snap.usedPct.toFixed(1)}% >= ${config.contextPctThreshold}%`);
-    }
-    if (snap.matched && snap.stepCount >= config.stepCountThreshold) {
-      triggers.push(`stepCount ${snap.stepCount} >= ${config.stepCountThreshold}`);
-    }
-    if (snap.matched && snap.sessionCostUsd >= config.costUsdThreshold) {
-      triggers.push(`sessionCostUsd $${snap.sessionCostUsd.toFixed(2)} >= $${config.costUsdThreshold}`);
-    }
-
     const snoozeInfo = convId ? config.snoozed?.[convId] || null : null;
     const handedOffInfo = convId ? config.handedOff?.[convId] || null : null;
     const pending = convId ? readPendingState(convId) : {};
+    const lineage = resolveRelayLineage(
+      convId,
+      conversation?.title || metrics.title || '',
+      config
+    );
+    const trajectorySteps =
+      metrics.matched && Number(metrics.rawStepCount) > 0
+        ? Number(metrics.rawStepCount)
+        : Number(pending?.lastSeenTrajectorySteps || pending?.lastAlertTrajectoryStep || 0);
+    const decision = evaluateHandoffDecision({
+      config,
+      metrics,
+      state: pending,
+      snoozeInfo,
+      trajectorySteps,
+      currentRelayRound: lineage.sourceRelayRound,
+      phase: 'status',
+    });
+
     return {
       conversationId: convId || null,
       config,
-      snapshot: snap,
-      thresholdReached: triggers.length > 0,
-      triggeredReasons: triggers,
-      snoozedUntilStep: snoozeInfo?.untilStep || null,
+      metrics,
+      snapshot: metrics,
+      thresholdReached: decision.thresholdReached,
+      triggeredReasons: decision.reasons,
+      decision,
+      relayRound: lineage.sourceRelayRound,
+      rootConversationId: lineage.rootConversationId || null,
+      isSubagent: Boolean(metrics.isSubagent || conversation?.parentConversationId),
+      lastSeenModelName: pending?.lastSeenModelName || null,
+      criticalTiersFired: Array.isArray(pending?.criticalTiersFired) ? pending.criticalTiersFired : [],
+      autoBlockedReason: decision.autoBlockedReason || pending?.autoBlockedReason || null,
+      snoozedUntilStep: snoozeInfo?.untilLlmStep || snoozeInfo?.untilStep || null,
       muted: Boolean(snoozeInfo?.muted),
       snoozeInfo,
       handedOff: handedOffInfo,
@@ -556,15 +785,31 @@ async function handleToolCall(name, rawArgs) {
     const current = loadConfig();
     const patch = {};
     if (typeof args.enabled === 'boolean') patch.enabled = args.enabled;
+    if (typeof args.handoffMode === 'string') patch.handoffMode = args.handoffMode;
+    if (typeof args.hardLockOnHandoff === 'boolean') {
+      patch.hardLockOnHandoff = args.hardLockOnHandoff;
+    }
     if (args.contextPctThreshold !== undefined) patch.contextPctThreshold = args.contextPctThreshold;
     if (args.stepCountThreshold !== undefined) patch.stepCountThreshold = args.stepCountThreshold;
     if (args.costUsdThreshold !== undefined) patch.costUsdThreshold = args.costUsdThreshold;
+    if (typeof args.costTriggerEnabled === 'boolean') {
+      patch.costTriggerEnabled = args.costTriggerEnabled;
+    }
     if (args.cooldownSteps !== undefined) patch.cooldownSteps = args.cooldownSteps;
     if (args.contextEscalationPct !== undefined) {
       patch.contextEscalationPct = args.contextEscalationPct;
     }
     if (args.criticalContextPct !== undefined) {
       patch.criticalContextPct = args.criticalContextPct;
+    }
+    if (Array.isArray(args.criticalContextTiers)) {
+      patch.criticalContextTiers = args.criticalContextTiers;
+    }
+    if (args.maxAutoRelayRounds !== undefined) {
+      patch.maxAutoRelayRounds = args.maxAutoRelayRounds;
+    }
+    if (args.minRelayIntervalSteps !== undefined) {
+      patch.minRelayIntervalSteps = args.minRelayIntervalSteps;
     }
     if (args.archiveRetentionDays !== undefined) {
       patch.archiveRetentionDays = args.archiveRetentionDays;
@@ -575,6 +820,12 @@ async function handleToolCall(name, rawArgs) {
     if (typeof args.defaultModel === 'string' && args.defaultModel.trim()) {
       patch.defaultModel = args.defaultModel.trim();
     }
+    if (typeof args.inheritAnnotations === 'boolean') {
+      patch.inheritAnnotations = args.inheritAnnotations;
+    }
+    if (typeof args.autoArchiveSource === 'boolean') {
+      patch.autoArchiveSource = args.autoArchiveSource;
+    }
 
     const snoozedPatch = {};
     const unmuteId = String(args.unmuteConversationId || '').trim();
@@ -584,17 +835,14 @@ async function handleToolCall(name, rawArgs) {
 
     const snoozeConvId = String(args.snoozeConversationId || '').trim();
     if (snoozeConvId) {
-      let snap = readUsageMonitorSnapshot(snoozeConvId);
-      if (!snap.matched) {
-        const fallbackSnap = queryUsageMonitorSessionFallback(snoozeConvId);
-        if (fallbackSnap) snap = fallbackSnap;
-      }
-      const matched = Boolean(snap.matched && Number.isFinite(snap.stepCount));
-      const baseSteps = matched
-        ? snap.stepCount
-        : Number.isFinite(Number(args.currentSteps))
+      const metrics = await getConversationMetrics(snoozeConvId);
+      const pending = readPendingState(snoozeConvId);
+      const matched = Boolean(metrics.matched && metrics.mainStepCount !== null);
+      const baseLlm = matched ? metrics.mainStepCount : null;
+      const baseTraj =
+        Number.isFinite(Number(args.currentSteps)) && Number(args.currentSteps) > 0
           ? Number(args.currentSteps)
-          : 0;
+          : Number(metrics.rawStepCount || pending?.lastSeenTrajectorySteps || 0);
       const deltaRaw = Number(args.snoozeSteps);
       const delta =
         Number.isFinite(deltaRaw) && deltaRaw >= 5
@@ -602,9 +850,11 @@ async function handleToolCall(name, rawArgs) {
           : current.cooldownSteps;
       snoozedPatch[snoozeConvId] = {
         muted: false,
-        untilStep: Math.round(baseSteps + delta),
+        untilStep: Math.round((matched ? baseLlm : baseTraj) + delta),
+        ...(baseLlm !== null ? { untilLlmStep: Math.round(baseLlm + delta) } : {}),
+        ...(baseTraj > 0 ? { untilTrajectoryStep: Math.round(baseTraj + delta * 3) } : {}),
         basis: matched ? 'llm' : 'trajectory',
-        ...(matched && Number.isFinite(snap.usedPct) ? { baselineContextPct: snap.usedPct } : {}),
+        ...(matched && metrics.usedPct !== null ? { baselineContextPct: metrics.usedPct } : {}),
         updatedAt: new Date().toISOString(),
       };
     }
@@ -643,13 +893,23 @@ async function handleToolCall(name, rawArgs) {
     const summaryMarkdown = String(args.summaryMarkdown || '').trim();
     if (!title) throw new Error('title is required');
     if (!summaryMarkdown) throw new Error('summaryMarkdown is required');
+    if (summaryMarkdown.length < MIN_SUMMARY_CHARS) {
+      throw new Error(
+        `summaryMarkdown is too short (${summaryMarkdown.length} chars < ${MIN_SUMMARY_CHARS}); provide a concise 6-section handoff summary.`
+      );
+    }
+    const rawStartMode = String(args.startMode || 'continue').trim().toLowerCase();
+    if (rawStartMode !== 'continue' && rawStartMode !== 'standby') {
+      throw new Error(`Invalid startMode "${rawStartMode}" (expected "continue" or "standby")`);
+    }
+    const triggerReason = String(args.triggerReason || 'manual').trim().toLowerCase();
 
     const config = loadConfig();
     const sourceConversationId = String(
       args.sourceConversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || ''
     ).trim();
 
-    // 幂等：同一来源会话已交接过则直接返回既有新会话，绝不重复创建
+    // 幂等：同一来源会话已交接过则直接返回既有新会话
     const existingHandoff = sourceConversationId ? config.handedOff?.[sourceConversationId] : null;
     if (existingHandoff && args.force !== true) {
       const t = existingHandoff.title || existingHandoff.newConversationId;
@@ -657,6 +917,8 @@ async function handleToolCall(name, rawArgs) {
         alreadyHandedOff: true,
         conversationId: existingHandoff.newConversationId,
         title: existingHandoff.title || null,
+        relayRound: existingHandoff.relayRound || null,
+        rootConversationId: existingHandoff.rootConversationId || null,
         conversationLink: `[${t}](conversation://${existingHandoff.newConversationId})`,
         archivePath: existingHandoff.archivePath || null,
         handedOffAt: existingHandoff.at || null,
@@ -666,21 +928,31 @@ async function handleToolCall(name, rawArgs) {
 
     const releaseLock = acquireHandoffLock(sourceConversationId || 'global');
     try {
-      // 双重检查：等锁期间可能已由并发调用完成交接
-      const fresh = sourceConversationId ? loadConfig().handedOff?.[sourceConversationId] : null;
+      const freshConfig = loadConfig();
+      const fresh = sourceConversationId ? freshConfig.handedOff?.[sourceConversationId] : null;
       if (fresh && args.force !== true) {
         const t = fresh.title || fresh.newConversationId;
         return {
           alreadyHandedOff: true,
           conversationId: fresh.newConversationId,
           title: fresh.title || null,
+          relayRound: fresh.relayRound || null,
+          rootConversationId: fresh.rootConversationId || null,
           conversationLink: `[${t}](conversation://${fresh.newConversationId})`,
           archivePath: fresh.archivePath || null,
           handedOffAt: fresh.at || null,
           directive: STOP_DIRECTIVE,
         };
       }
-      return await createHandoffLocked({ args, title, summaryMarkdown, config, sourceConversationId });
+      return await createHandoffLocked({
+        args,
+        title,
+        summaryMarkdown,
+        config: freshConfig,
+        sourceConversationId,
+        startMode: rawStartMode,
+        triggerReason,
+      });
     } finally {
       releaseLock();
     }
@@ -694,6 +966,7 @@ async function handleToolCall(name, rawArgs) {
     if (!existsSync(handoffsDir)) {
       return { handoffsDir, items: [] };
     }
+    const chains = loadChains();
     const files = readdirSync(handoffsDir)
       .filter((f) => f.endsWith('.md'))
       .sort((a, b) => b.localeCompare(a))
@@ -701,13 +974,14 @@ async function handleToolCall(name, rawArgs) {
 
     const items = files.map((filename) => {
       const fullPath = join(handoffsDir, filename);
-      let content = '';
+      let head = '';
       try {
-        content = readFileSync(fullPath, 'utf8');
+        head = readFileSync(fullPath, 'utf8').slice(0, 4096);
       } catch {
-        content = '';
+        head = '';
       }
-      const meta = parseHandoffHeader(content);
+      const meta = parseHandoffHeader(head);
+      const chain = meta.newConversationId ? chains[meta.newConversationId] || null : null;
       return {
         filename,
         path: fullPath,
@@ -715,6 +989,11 @@ async function handleToolCall(name, rawArgs) {
         createdAt: meta.createdAt || null,
         sourceConversationId: meta.sourceConversationId || null,
         newConversationId: meta.newConversationId || null,
+        relayRound: chain?.relayRound || meta.relayRound || null,
+        rootConversationId: chain?.rootConversationId || meta.rootConversationId || null,
+        startMode: chain?.startMode || meta.startMode || null,
+        triggerReason: meta.triggerReason || null,
+        resolvedModel: meta.resolvedModel || null,
         projectId: meta.projectId || 'outside-of-project',
       };
     });

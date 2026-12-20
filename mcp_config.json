@@ -3,6 +3,7 @@
     "handoff": {
       "command": "node",
       "args": [
+        "--no-warnings",
         "${PLUGIN_ROOT}/server/handoff-mcp.mjs"
       ],
       "env": {
