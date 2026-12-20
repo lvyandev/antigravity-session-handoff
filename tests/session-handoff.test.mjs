@@ -24,6 +24,7 @@ import {
   detectPendingUserDecisionFromTranscript,
   evaluateHandoffDecision,
   evaluateSummaryQuality,
+  extractActiveWorktreeDirs,
   extractPinnedConstraintsFromSummary,
   extractRootGoalFromSummary,
   extractUserGoalContextFromTranscript,
@@ -851,7 +852,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.2.0');
+        assert.equal(responses[0].result.serverInfo.version, '2.2.1');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
@@ -1035,6 +1036,61 @@ describe('v2.2 transcript grounding, rootGoal truncation, quality gate, projectO
     assert.equal(good.ok, true);
     assert.equal(good.shouldReject, false);
   });
+
+  it('v2.2.1 prevents mid-word anchor slicing, warns against wrong locked link UUID, and captures active worktree snapshot', () =>
+    withTempEnv(({ dir, dbPath, env }) => {
+      // 1. Worktree detection ignores "勿动" & non-existent entries, captures active real worktree
+      const mainRepo = join(dir, 'repo');
+      const activeWt = join(mainRepo, 'worktrees', 'p3');
+      const forbiddenWt = join(mainRepo, 'worktrees', 'other');
+      mkdirSync(activeWt, { recursive: true });
+      mkdirSync(forbiddenWt, { recursive: true });
+      writeFileSync(join(activeWt, '.git'), 'gitdir: fake\n', 'utf8');
+      writeFileSync(join(forbiddenWt, '.git'), 'gitdir: fake\n', 'utf8');
+      const md = [
+        `正在开发 ${activeWt}（未提交改动）`,
+        `勿动其他会话目录 ${forbiddenWt}`,
+        `已删除 ${join(mainRepo, 'worktrees', 'deleted')}`,
+      ].join('\n');
+      assert.deepEqual(extractActiveWorktreeDirs(md, mainRepo), [activeWt]);
+
+      // 2. Locked PreToolUse deny & PreInvocation message explicitly warn against echoing source ID
+      saveConfig({
+        hardLockOnHandoff: true,
+        handedOff: {
+          'src-lock': { newConversationId: 'new-target', title: '接力#1：Next', at: new Date().toISOString() },
+        },
+      }, env);
+      const denyOut = runHook(PRETOOL_HOOK, { conversationId: 'src-lock', toolCall: { name: 'enter_plan_mode', args: {} } }, env);
+      assert.equal(denyOut.decision, 'deny');
+      assert.match(denyOut.reason, /conversation:\/\/new-target/);
+      assert.match(denyOut.reason, /严禁输出原会话 ID src-lock/);
+
+      const lockedPre = runHook(PRE_HOOK, { conversationId: 'src-lock', invocationNum: 0 }, env);
+      assert.match(lockedPre.injectSteps[0].systemMessage.systemMessage, /严禁写成原会话 ID src-lock/);
+      assert.match(lockedPre.injectSteps[0].systemMessage.metadata.user_markdown, /conversation:\/\/new-target/);
+
+      // 3. Critical PreInvocation anchor uses smart truncation (no mid-word English cut like "d" from "debuff")
+      const now = Date.now();
+      const longGoal = `${'请完整梳理三个职业技能属性状态与联动机制，同时不能只加强玩家完全不管怪物，'.repeat(6)}加上怪物 debuff 生态与驱散反制。`;
+      createSampleLedger(
+        dbPath,
+        [{ id: 'crit-trunc', stepCount: 40, updatedAtMs: now, meta: { rawStepCount: 90 } }],
+        [{ cascadeId: 'crit-trunc', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 410000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } }]
+      );
+      recordChainEntry('crit-trunc', {
+        sourceConversationId: 'orig-0',
+        rootConversationId: 'orig-0',
+        relayRound: 1,
+        title: '接力#1：Long',
+        rootGoal: longGoal,
+        createdAt: new Date().toISOString(),
+      }, env);
+      const critRes = runHook(PRE_HOOK, { conversationId: 'crit-trunc', invocationNum: 0 }, env);
+      const critText = critRes.injectSteps[0].systemMessage.systemMessage;
+      assert.ok(!/debuff/.test(critText) || !/ d\n/.test(critText), 'must not slice mid-word to single trailing d');
+      assert.match(critText, /锚定原始目标（勿被子任务覆盖）：.*…\n/);
+    }));
 
   it('applies projectOverrides by priority (projectId > cwdPrefix > basename) and reads workspaceUri in Stop hook', () =>
     withTempEnv(({ dbPath, env }) => {

@@ -107,6 +107,7 @@ async function main() {
   const title = handed.title || handed.newConversationId;
   return deny(
     `本会话已交接至 [${title}](conversation://${handed.newConversationId}) 并处于硬锁定状态，已拦截工具 ${toolName}。` +
+      `引导用户时必须原样复制目标链接 conversation://${handed.newConversationId}（严禁输出原会话 ID ${conversationId}）。` +
       `如需在原对话继续，请用户明确要求解除锁定后仅调用 handoff_configure({ reopenConversationId: "${conversationId}" })。`
   );
 }

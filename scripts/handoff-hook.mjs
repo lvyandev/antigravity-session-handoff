@@ -6,6 +6,7 @@ import {
   readPendingState,
   resolveEffectiveConfig,
   resolveRelayLineage,
+  truncateSmartMarkdown,
   writePendingState,
 } from '../lib/common.mjs';
 
@@ -35,7 +36,7 @@ function buildLockedMessage(conversationId, info) {
   return [
     '<session-handoff-locked>',
     `本会话 (${conversationId}) 已交接至 [${t}](conversation://${info.newConversationId})，原对话已硬锁定。`,
-    '严禁继续执行原任务或再次交接，仅用 1-2 句引导用户前往新对话。',
+    `严禁继续执行原任务或再次交接，仅用 1-2 句引导用户前往新对话；回复链接必须原样复制 conversation://${info.newConversationId}（严禁写成原会话 ID ${conversationId}）。`,
     `仅当用户明确要求「在原对话继续 / 解锁」时，先调用 handoff_configure({ reopenConversationId: "${conversationId}" })。`,
     '</session-handoff-locked>',
   ].join('\n');
@@ -45,7 +46,7 @@ function buildLockedMessage(conversationId, info) {
 function buildCriticalMessage({ conversationId, decision, cwd, rootGoal, pinnedConstraints }) {
   const cwdHint = cwd ? `, cwd: "${cwd}"` : '';
   const anchorLines = [];
-  if (rootGoal) anchorLines.push(`锚定原始目标（勿被子任务覆盖）：${rootGoal.slice(0, 200)}`);
+  if (rootGoal) anchorLines.push(`锚定原始目标（勿被子任务覆盖）：${truncateSmartMarkdown(rootGoal, 200)}`);
   if (Array.isArray(pinnedConstraints) && pinnedConstraints.length > 0) {
     anchorLines.push(`跨轮硬约束：${pinnedConstraints.slice(0, 3).join('；')}`);
   }

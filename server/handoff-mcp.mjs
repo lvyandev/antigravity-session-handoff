@@ -17,6 +17,7 @@ import {
   collectGitSnapshot,
   evaluateHandoffDecision,
   evaluateSummaryQuality,
+  extractActiveWorktreeDirs,
   extractPinnedConstraintsFromSummary,
   extractRootGoalFromSummary,
   extractUserGoalContextFromTranscript,
@@ -407,10 +408,24 @@ export function resolveSourceRelayRound(sourceConversationId, sourceTitle, confi
   return resolveRelayLineage(sourceConversationId, sourceTitle, config).sourceRelayRound;
 }
 
-function formatEnvSnapshotSection(git, artifacts) {
+function formatEnvSnapshotSection(git, artifacts, worktreeSnapshots = []) {
   const lines = [];
+  if (Array.isArray(worktreeSnapshots) && worktreeSnapshots.length > 0) {
+    for (const wt of worktreeSnapshots) {
+      lines.push(`- **活跃 Worktree**: \`${wt.cwd}\``);
+      lines.push(
+        `  - **Git**: 分支 \`${wt.branch}\` · HEAD \`${wt.head}\` · 变更 ${wt.changedCount} 项（暂存 ${wt.stagedCount} / 未暂存或未跟踪 ${wt.dirtyCount}）`
+      );
+      if (Array.isArray(wt.changedFiles) && wt.changedFiles.length > 0) {
+        lines.push(`  - **改动文件（最多 15 项）**: ${wt.changedFiles.map((f) => `\`${f}\``).join('、')}`);
+      }
+      if (Array.isArray(wt.recentCommits) && wt.recentCommits.length > 0) {
+        lines.push(`  - **近期提交**: ${wt.recentCommits.map((c) => `\`${c}\``).join('；')}`);
+      }
+    }
+  }
   if (git) {
-    lines.push(`- **工作区**: \`${git.cwd}\``);
+    lines.push(`- **${worktreeSnapshots.length > 0 ? '共享主仓/工作区' : '工作区'}**: \`${git.cwd}\``);
     lines.push(
       `- **Git**: 分支 \`${git.branch}\` · HEAD \`${git.head}\` · 变更 ${git.changedCount} 项（暂存 ${git.stagedCount} / 未暂存或未跟踪 ${git.dirtyCount}）`
     );
@@ -594,8 +609,10 @@ async function createHandoffLocked({
       : effConfig.inheritAnnotations !== false;
 
   const gitSnapshot = effectiveCwd ? collectGitSnapshot(effectiveCwd) : null;
+  const worktreeDirs = extractActiveWorktreeDirs(summaryMarkdown, effectiveCwd);
+  const worktreeSnapshots = worktreeDirs.map((d) => collectGitSnapshot(d)).filter(Boolean);
   const artifacts = collectArtifactFiles(args.artifactDirectoryPath, sourceConversationId);
-  const envSection = formatEnvSnapshotSection(gitSnapshot, artifacts);
+  const envSection = formatEnvSnapshotSection(gitSnapshot, artifacts, worktreeSnapshots);
   const missingSections = quality.missingSections.length > 0 ? quality.missingSections : detectMissingSections(summaryMarkdown);
 
   // 客观目标锚点：从真实 transcript.jsonl 提取首轮用户原话与近期修正指令（防高上下文回忆泛化）
@@ -945,6 +962,7 @@ async function createHandoffLocked({
     ...(quality.warnings.length > 0 ? { qualityWarnings: quality.warnings } : {}),
     ...(cloudSyncResult ? { cloudSyncResult } : {}),
     ...(gitSnapshot ? { gitSnapshot } : {}),
+    ...(worktreeSnapshots.length > 0 ? { worktreeSnapshots } : {}),
     ...(prunedArchivesCount > 0 ? { prunedArchivesCount } : {}),
     ...(sourceLockError ? { sourceLockError } : {}),
     ...(archiveSourceError ? { archiveSourceError } : {}),
