@@ -53,6 +53,7 @@ import {
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const PRE_HOOK = join(PLUGIN_ROOT, 'scripts', 'handoff-hook.mjs');
+const PREINV_FAST = join(PLUGIN_ROOT, 'scripts', 'handoff-preinv-fast.sh');
 const STOP_HOOK = join(PLUGIN_ROOT, 'scripts', 'handoff-stop-hook.mjs');
 const PRETOOL_HOOK = join(PLUGIN_ROOT, 'scripts', 'handoff-pretool-hook.mjs');
 const PRETOOL_FAST = join(PLUGIN_ROOT, 'scripts', 'handoff-pretool-fast.sh');
@@ -272,6 +273,7 @@ describe('session-handoff v2 config & locking', () => {
     assert.equal(DEFAULT_CONFIG.defaultModel, 'inherit');
     assert.deepEqual([...DEFAULT_CONFIG.criticalContextTiers], [80, 88, 93]);
     assert.equal(DEFAULT_CONFIG.costTriggerEnabled, false);
+    assert.equal(DEFAULT_CONFIG.minRelayIntervalSteps, 3);
 
     // Legacy criticalContextPct override keeps higher default tiers
     const legacy = normalizeConfig({ criticalContextPct: 85 });
@@ -622,7 +624,7 @@ describe('Hook scripts end-to-end', () => {
       const autoRes = runHook(STOP_HOOK, { conversationId: 's-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true, cwd: '/tmp/ws' }, env);
       assert.equal(autoRes.decision, 'continue');
       assert.match(autoRes.reason, /<session-handoff-auto>/);
-      assert.match(autoRes.reason, /startMode: "standby"/);
+      assert.match(autoRes.reason, /"standby"/);
 
       // Ask mode asks via ask_question
       saveConfig({ handoffMode: 'ask' }, env);
@@ -632,21 +634,28 @@ describe('Hook scripts end-to-end', () => {
       assert.match(askRes.reason, /<session-handoff-alert>/);
       assert.match(askRes.reason, /ask_question/);
 
-      // Auto mode round cap: silent on soft threshold, escalates to ask on new critical tier
+      // Auto mode round cap: asks ONCE on soft threshold, then suppresses repeat via cooldown
       saveConfig({ handoffMode: 'auto', maxAutoRelayRounds: 2 }, env);
       recordChainEntry('s-1', {
         sourceConversationId: 's-0',
         rootConversationId: 's-root',
         relayRound: 2,
+        consecutiveAutoRounds: 2,
+        startMode: 'continue',
         title: '接力#2：Capped',
         createdAt: new Date().toISOString(),
       }, env);
       writePendingState('s-1', { pendingCount: 0, criticalTiersFired: [] }, env);
+      const capAsk1 = runHook(STOP_HOOK, { conversationId: 's-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true }, env);
+      assert.equal(capAsk1.decision, 'continue');
+      assert.match(capAsk1.reason, /<session-handoff-alert>/);
+      assert.match(capAsk1.reason, /max_auto_relay_rounds_reached/);
+      assert.match(readPendingState('s-1', env).autoBlockedReason || '', /max_auto_relay_rounds_reached/);
+      // Second soft stop is cooled down (no repeated modal)
       assert.deepEqual(
         runHook(STOP_HOOK, { conversationId: 's-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true }, env),
         {}
       );
-      assert.match(readPendingState('s-1', env).autoBlockedReason || '', /max_auto_relay_rounds_reached/);
     }));
 
   it('PreToolUse hard-locks handed-off sessions while allowing read-only & reopen', () =>
@@ -838,12 +847,12 @@ describe('MCP server end-to-end with mock ConversationService', () => {
             { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Phase 2 Again', summaryMarkdown: makeSummary(), sourceConversationId: 'src-1' } } },
             // List handoffs includes relayRound, rootConversationId, startMode
             { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'list_handoffs', arguments: { limit: 5 } } },
-            // auto_soft safeguard rejects when maxAutoRelayRounds reached
-            { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'handoff_configure', arguments: { maxAutoRelayRounds: 1 } } },
-            { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Blocked Auto', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-1', triggerReason: 'auto_soft' } } },
-            // Round 2 inherits rootGoal, pinnedConstraints, and prevArchivePath automatically
-            { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'handoff_configure', arguments: { maxAutoRelayRounds: 5 } } },
-            { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Phase 3', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-1', startMode: 'continue', triggerReason: 'manual' } } },
+            // Round 2 inherits rootGoal, pinnedConstraints, and prevArchivePath automatically (after standby round)
+            { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'handoff_configure', arguments: { maxAutoRelayRounds: 5 } } },
+            { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Phase 3', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-1', startMode: 'continue', triggerReason: 'manual' } } },
+            // auto_soft safeguard rejects when consecutive continue rounds reach maxAutoRelayRounds
+            { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'handoff_configure', arguments: { maxAutoRelayRounds: 1 } } },
+            { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Blocked Auto', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-2', triggerReason: 'auto_soft' } } },
             // Group by root returns single 2-round chain
             { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'list_handoffs', arguments: { groupByRoot: true, projectId: 'proj-1' } } },
             // Reopen src-1 restores title prefix, removes handed-off tag, and sets grace snooze
@@ -852,7 +861,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.2.1');
+        assert.equal(responses[0].result.serverInfo.version, '2.3.0');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
@@ -924,13 +933,10 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.match(mdText, /gemini-4-helium/);
         assert.match(mdText, /环境快照/);
 
-        // auto_soft defense-in-depth safeguard rejected on relayed conv at cap=1
-        assert.equal(responses[8].result.isError, true);
-        assert.match(responses[8].result.content[0].text, /AUTO_RELAY_LIMIT_REACHED/);
-
         // Round 2 inherited anchored goal, explicit + auto-extracted pinned constraints, and prevArchivePath
-        const r2 = JSON.parse(responses[10].result.content[0].text);
+        const r2 = JSON.parse(responses[8].result.content[0].text);
         assert.equal(r2.relayRound, 2);
+        assert.equal(r2.consecutiveAutoRounds, 1);
         assert.equal(r2.rootConversationId, 'src-1');
         assert.ok(r2.pinnedConstraints.includes('Issue #1414 必须补测试'));
         assert.ok(r2.pinnedConstraints.some((c) => c.includes('不要把子代理步数')));
@@ -938,6 +944,10 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.match(r2Call.body.prompt[0].text, /链级锚定目标/);
         assert.match(r2Call.body.prompt[0].text, /Issue #1414 必须补测试/);
         assert.match(r2Call.body.prompt[0].text, /上一轮归档/);
+
+        // auto_soft defense-in-depth safeguard rejected on consecutive continue conv at cap=1
+        assert.equal(responses[10].result.isError, true);
+        assert.match(responses[10].result.content[0].text, /AUTO_RELAY_LIMIT_REACHED/);
 
         // Grouped chain view
         const grouped = JSON.parse(responses[11].result.content[0].text);
@@ -1249,5 +1259,254 @@ describe('v2.2 transcript grounding, rootGoal truncation, quality gate, projectO
     } finally {
       await mockLs.close();
     }
+  });
+});
+
+describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, quote grounding & parallel effects', () => {
+  it('eliminates false min_relay_interval_not_met badges on fresh windows and dedupes capped badge key', () =>
+    withTempEnv(({ dbPath, env }) => {
+      const now = Date.now();
+      createSampleLedger(
+        dbPath,
+        [
+          { id: 'fresh-r1', stepCount: 1, updatedAtMs: now, meta: { rawStepCount: 4 } },
+          { id: 'capped-low', stepCount: 1, updatedAtMs: now, meta: { rawStepCount: 4 } },
+          { id: 'capped-hi', stepCount: 40, updatedAtMs: now, meta: { rawStepCount: 80 } },
+        ],
+        [
+          { cascadeId: 'fresh-r1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 50000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+          { cascadeId: 'capped-low', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 50000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+          { cascadeId: 'capped-hi', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+        ]
+      );
+
+      saveConfig({ handoffMode: 'auto', minRelayIntervalSteps: 3, maxAutoRelayRounds: 5 }, env);
+      recordChainEntry('fresh-r1', { sourceConversationId: 'src-0', rootConversationId: 'src-0', relayRound: 1, consecutiveAutoRounds: 1, startMode: 'continue', createdAt: new Date().toISOString() }, env);
+      recordChainEntry('capped-low', { sourceConversationId: 'src-5', rootConversationId: 'src-0', relayRound: 6, consecutiveAutoRounds: 6, startMode: 'continue', createdAt: new Date().toISOString() }, env);
+      recordChainEntry('capped-hi', { sourceConversationId: 'src-5', rootConversationId: 'src-0', relayRound: 6, consecutiveAutoRounds: 6, startMode: 'continue', createdAt: new Date().toISOString() }, env);
+
+      // Fresh relay window at 10% context / 1 step must emit NOTHING (no blocked badge!)
+      assert.deepEqual(runHook(PRE_HOOK, { conversationId: 'fresh-r1', invocationNum: 0 }, env), {});
+      assert.equal(readPendingState('fresh-r1', env).lastBadgeKey, undefined);
+
+      // Capped window below threshold (10%) must NOT emit blocked badge either
+      assert.deepEqual(runHook(PRE_HOOK, { conversationId: 'capped-low', invocationNum: 0 }, env), {});
+      assert.equal(readPendingState('capped-low', env).lastBadgeKey, undefined);
+
+      // Capped window AT soft threshold (60%) emits static deduped badge key ONCE
+      const b1 = runHook(PRE_HOOK, { conversationId: 'capped-hi', invocationNum: 0 }, env);
+      assert.match(b1.injectSteps[0].systemMessage.metadata.user_markdown, /连续自动接力已达上限/);
+      assert.equal(readPendingState('capped-hi', env).lastBadgeKey, 'blocked:max_auto_relay_rounds');
+      assert.deepEqual(runHook(PRE_HOOK, { conversationId: 'capped-hi', invocationNum: 0 }, env), {});
+
+      // State machine also keeps autoBlockedReason null when thresholdReached is false in pre/stop
+      const dPre = evaluateHandoffDecision({
+        config: normalizeConfig({ handoffMode: 'auto', minRelayIntervalSteps: 3, maxAutoRelayRounds: 5 }),
+        metrics: { matched: true, usedPct: 10, mainStepCount: 1 },
+        currentRelayRound: 1,
+        consecutiveAutoRounds: 1,
+        phase: 'pre',
+      });
+      assert.equal(dPre.thresholdReached, false);
+      assert.equal(dPre.autoBlockedReason, null);
+    }));
+
+  it('runs handoff-preinv-fast.sh on inv 0 and multiples of 5 and fires mid-turn critical tier once', () =>
+    withTempEnv(({ dbPath, env }) => {
+      const now = Date.now();
+      createSampleLedger(
+        dbPath,
+        [
+          { id: 'mid-1', stepCount: 40, updatedAtMs: now, meta: { rawStepCount: 90 } },
+          { id: 'mid-lock', stepCount: 40, updatedAtMs: now, meta: { rawStepCount: 90 } },
+        ],
+        [
+          { cascadeId: 'mid-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 420000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+          { cascadeId: 'mid-lock', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 420000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+        ]
+      );
+      saveConfig({
+        handedOff: {
+          'mid-lock': { newConversationId: 'next-lock', title: 'Locked', at: new Date().toISOString() },
+        },
+      }, env);
+
+      const runFast = (payload) => {
+        const out = execFileSync('sh', [PREINV_FAST], {
+          input: JSON.stringify(payload),
+          env,
+          encoding: 'utf8',
+          timeout: 3000,
+        }).trim();
+        return out ? JSON.parse(out) : {};
+      };
+
+      // invocationNum 2 skipped without running Node
+      assert.deepEqual(runFast({ conversationId: 'mid-1', invocationNum: 2 }), {});
+      assert.equal(readPendingState('mid-1', env).midTurnCritCount, undefined);
+
+      // invocationNum 5 catches 84% critical tier and increments midTurnCritCount
+      const res5 = runFast({ conversationId: 'mid-1', invocationNum: 5, cwd: '/tmp/ws' });
+      const msg5 = res5.injectSteps[0].systemMessage.systemMessage;
+      assert.match(msg5, /<session-handoff-critical>/);
+      assert.match(msg5, /call_mcp_tool/);
+      assert.match(msg5, /无需读取 SKILL\.md/);
+      assert.equal(readPendingState('mid-1', env).midTurnCritCount, 1);
+
+      // invocationNum 10 is idempotent (same tier already fired)
+      assert.deepEqual(runFast({ conversationId: 'mid-1', invocationNum: 10 }), {});
+
+      // Locked session skips repeat injection on mid-turn check (inv 5)
+      assert.deepEqual(runFast({ conversationId: 'mid-lock', invocationNum: 5 }), {});
+    }));
+
+  it('resets consecutiveAutoRounds on standby, supports resetChain, and prioritizes newest constraints up to 16', async () => {
+    const mockLs = await startMockLs();
+    try {
+      await withTempEnv(async ({ env }) => {
+        const mcpEnv = {
+          ...env,
+          ANTIGRAVITY_LS_ADDRESS: mockLs.address,
+          ANTIGRAVITY_CSRF_TOKEN: mockLs.csrfToken,
+        };
+        saveConfig({ maxAutoRelayRounds: 2 }, env);
+        // Seed chain with 16 old constraints + relayRound 5 + standby startMode (consecutiveAutoRounds = 0)
+        const oldConstraints = Array.from({ length: 16 }, (_, i) => `严禁修改旧模块-${i + 1}`);
+        recordChainEntry('stby-1', {
+          sourceConversationId: 'root-old',
+          rootConversationId: 'root-old',
+          relayRound: 5,
+          consecutiveAutoRounds: 0,
+          startMode: 'standby',
+          rootGoal: '旧阶段目标内容',
+          pinnedConstraints: oldConstraints,
+          title: '接力#5：Old Standby',
+          createdAt: new Date().toISOString(),
+        }, env);
+
+        const lineage = resolveRelayLineage('stby-1', '', {}, env);
+        assert.equal(lineage.sourceRelayRound, 5);
+        assert.equal(lineage.consecutiveAutoRounds, 0);
+
+        const newSummary = makeSummary('\n- 严禁触碰最新模块-NEW\n').replace(
+          '- 不要把子代理步数和费用计入主会话触发条件。',
+          '- 不要把子代理步数和费用计入主会话触发条件。\n- 必须保留新约束-FRESH-1\n- 禁止忽略新红线-FRESH-2'
+        );
+
+        const responses = await callMcpBatch(
+          [
+            // auto_soft succeeds despite relayRound=5 because standby reset consecutiveAutoRounds to 0!
+            { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'After Standby', summaryMarkdown: newSummary, sourceConversationId: 'stby-1', triggerReason: 'auto_soft', startMode: 'continue', pinnedConstraints: ['显式最高优约束 #9999'] } } },
+            // resetChain starts fresh round #1 with clean goal and constraints
+            { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Brand New Task', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-1', triggerReason: 'auto_soft', startMode: 'continue', resetChain: true } } },
+            // status reports new observability fields
+            { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'handoff_status', arguments: { conversationId: 'new-conv-2' } } },
+          ],
+          mcpEnv
+        );
+
+        assert.equal(responses[0].result.isError, false);
+        const r1 = JSON.parse(responses[0].result.content[0].text);
+        assert.equal(r1.relayRound, 6);
+        assert.equal(r1.consecutiveAutoRounds, 1);
+        assert.equal(r1.pinnedConstraints.length, 16);
+        assert.equal(r1.pinnedConstraints[0], '显式最高优约束 #9999');
+        assert.ok(r1.pinnedConstraints.includes('必须保留新约束-FRESH-1'));
+        assert.ok(r1.pinnedConstraints.includes('禁止忽略新红线-FRESH-2'));
+
+        assert.equal(responses[1].result.isError, false);
+        const rReset = JSON.parse(responses[1].result.content[0].text);
+        assert.equal(rReset.relayRound, 1);
+        assert.equal(rReset.consecutiveAutoRounds, 1);
+        assert.equal(rReset.rootConversationId, 'new-conv-1');
+        assert.ok(!rReset.rootGoal.includes('旧阶段目标内容'));
+
+        const st = JSON.parse(responses[2].result.content[0].text);
+        assert.equal(st.consecutiveAutoRounds, 1);
+        assert.equal(st.deferredCount, 0);
+        assert.equal(st.midTurnCritCount, 0);
+      });
+    } finally {
+      await mockLs.close();
+    }
+  });
+
+  it('extracts directives beyond 64KB tail and handles @[Quote] cleanly', () =>
+    withTempEnv(({ dir }) => {
+      const trPath = join(dir, 'big-transcript.jsonl');
+      const lines = [
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n重构网关分流与缓存策略\n</USER_REQUEST>' }),
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n@[Quote]\n</USER_REQUEST>' }),
+        JSON.stringify({
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          content: '<USER_REQUEST>\n@[Quote]\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n@[Quote] is a [Text Block]:\n保留国内直连白名单不要动\n</ADDITIONAL_METADATA>',
+        }),
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n额外补充：不要改动生产 DNS 配置\n</USER_REQUEST>' }),
+      ];
+      // Push > 100KB of tool output AFTER the last user directive
+      for (let i = 0; i < 40; i += 1) {
+        lines.push(JSON.stringify({ source: 'MODEL', type: 'GENERIC', content: `tool output chunk ${i}: ${'x'.repeat(3000)}` }));
+      }
+      writeFileSync(trPath, `${lines.join('\n')}\n`, 'utf8');
+
+      const ctx = extractUserGoalContextFromTranscript(trPath);
+      assert.match(ctx.originRequest, /重构网关分流/);
+      assert.equal(ctx.recentUserDirectives.length, 2);
+      assert.ok(ctx.recentUserDirectives[0].includes('保留国内直连白名单不要动'));
+      assert.ok(ctx.recentUserDirectives[1].includes('不要改动生产 DNS 配置'));
+      assert.ok(!ctx.recentUserDirectives.some((d) => d === '@[Quote]'));
+    }));
+
+  it('detects multi-line Chinese pending decisions, ignores heading/code/URL ?, and increments deferredCount', () =>
+    withTempEnv(({ dir, dbPath, env }) => {
+      const cases = [
+        ['告诉我我就继续微调或准备合入 main 的清单。', true],
+        ['另外刚才会话长度触发了自动接力提示，等你选完这两项我再继续。', true],
+        ['确认方向或提出微调意见后，我将拆解对应 Issue 并制定实施计划。', true],
+        ['后台核查已完成。\n待你确认是否执行上述两项调整。', true],
+        ['## 是否需要调整？\n全部测试已通过并推送完成。', false],
+        [`已完成修复。\n${'详情段落 '.repeat(4000)}\n你觉得这个方案怎么样？`, true],
+      ];
+      cases.forEach(([msg, expected], idx) => {
+        const fp = join(dir, `dec-${idx}.jsonl`);
+        writeFileSync(fp, `${JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: msg })}\n`, 'utf8');
+        assert.equal(detectPendingUserDecisionFromTranscript(fp).pending, expected, `case #${idx}: ${msg.slice(0, 40)}`);
+      });
+
+      const now = Date.now();
+      createSampleLedger(
+        dbPath,
+        [{ id: 'def-1', stepCount: 30, updatedAtMs: now, meta: { rawStepCount: 60 } }],
+        [{ cascadeId: 'def-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } }]
+      );
+      const decFile = join(dir, 'dec-0.jsonl');
+      assert.deepEqual(runHook(STOP_HOOK, { conversationId: 'def-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true, transcriptPath: decFile }, env), {});
+      assert.equal(readPendingState('def-1', env).deferredCount, 1);
+
+      // Self-contained Stop hook prompt omits "按 session-handoff Skill" and inlines call_mcp_tool
+      const doneFile = join(dir, 'done-0.jsonl');
+      writeFileSync(doneFile, `${JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: '全部任务已完成并推送。' })}\n`, 'utf8');
+      const stopRes = runHook(STOP_HOOK, { conversationId: 'def-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true, transcriptPath: doneFile }, env);
+      assert.equal(stopRes.decision, 'continue');
+      assert.match(stopRes.reason, /ServerName="session-handoff_handoff"/);
+      assert.match(stopRes.reason, /无需读取 SKILL\.md/);
+      assert.ok(!stopRes.reason.includes('按 session-handoff Skill'));
+    }));
+
+  it('excludes internal Antigravity scratch directory from cloudSync projectId and git snapshot', () => {
+    const scratchPath = '/Users/alice/.gemini/antigravity/brain/5bf0963b-b96b-4034-b0d4-3266898c464b/scratch';
+    const tgt = resolveCloudSyncTarget({ cwd: scratchPath, homeDir: '/Users/alice' });
+    assert.equal(tgt.allowed, true);
+    assert.equal(tgt.projectId, 'global');
+    assert.equal(tgt.matchedBy, 'default');
+    assert.equal(collectGitSnapshot(scratchPath), null);
+
+    const workTgt = resolveCloudSyncTarget({
+      cwd: scratchPath,
+      cloudSync: { defaultDomain: 'work' },
+      homeDir: '/Users/alice',
+    });
+    assert.equal(workTgt.projectId, 'work/shared');
   });
 });

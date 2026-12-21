@@ -3,7 +3,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node --no-warnings ./scripts/handoff-hook.mjs",
+        "command": "sh ./scripts/handoff-preinv-fast.sh",
         "timeout": 5
       }
     ],

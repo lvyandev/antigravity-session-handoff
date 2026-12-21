@@ -159,11 +159,11 @@ const TOOLS = [
         },
         maxAutoRelayRounds: {
           type: 'integer',
-          description: 'Maximum consecutive auto-relay rounds before falling back to manual confirmation (1-50, default 5).',
+          description: 'Maximum consecutive auto-relay rounds ("continue" mode) before falling back to ask mode at soft threshold (1-50, default 5). Standby rounds reset consecutive count.',
         },
         minRelayIntervalSteps: {
           type: 'integer',
-          description: 'Minimum main-conversation steps required before auto-relay fires again on a relayed conversation (0-500, default 10).',
+          description: 'Minimum main-conversation steps required before auto-relay fires again on a relayed conversation (0-500, default 3).',
         },
         archiveRetentionDays: {
           type: 'integer',
@@ -292,6 +292,10 @@ const TOOLS = [
         archiveSource: {
           type: 'boolean',
           description: 'Override whether to archive the source conversation via UpdateConversation after handoff.',
+        },
+        resetChain: {
+          type: 'boolean',
+          description: 'Optional: reset relay chain lineage (round #1, fresh rootGoal/constraints) when starting a brand-new task in an existing standby window.',
         },
         force: {
           type: 'boolean',
@@ -471,17 +475,19 @@ function formatAnchoredGoalSection(rootGoal, pinnedConstraints, prevArchivePath,
   return ['## 链级锚定目标（跨轮透传，防衰减）', ...lines].join('\n');
 }
 
-function mergeConstraints(baseList, extraList) {
+function mergeConstraints(priorityList, ...otherLists) {
   const out = [];
   const seen = new Set();
-  for (const src of [baseList, extraList]) {
+  for (const src of [priorityList, ...otherLists]) {
     const arr = Array.isArray(src) ? src : [];
     for (const raw of arr) {
       const clean = String(raw || '').replace(/^\s*[-*•]\s*/, '').trim().slice(0, 240);
-      if (!clean || seen.has(clean)) continue;
-      seen.add(clean);
+      if (!clean) continue;
+      const key = clean.toLowerCase().replace(/\s+/g, ' ');
+      if (seen.has(key)) continue;
+      seen.add(key);
       out.push(clean);
-      if (out.length >= 12) return out;
+      if (out.length >= 16) return out;
     }
   }
   return out;
@@ -561,19 +567,35 @@ async function createHandoffLocked({
   });
   const effConfig = effResolved.config;
 
-  const lineage = resolveRelayLineage(sourceConversationId, sourceTitle, effConfig);
+  const resetChain = args.resetChain === true;
+  const rawLineage = resolveRelayLineage(sourceConversationId, sourceTitle, effConfig);
+  const lineage = resetChain
+    ? {
+        sourceRelayRound: 0,
+        sourceStartMode: null,
+        consecutiveAutoRounds: 0,
+        rootConversationId: sourceConversationId || '',
+        rootGoal: '',
+        pinnedConstraints: [],
+        prevArchivePath: '',
+      }
+    : rawLineage;
   const relayRound = lineage.sourceRelayRound + 1;
   const rootConversationId = lineage.rootConversationId || sourceConversationId || '';
+  const nextConsecutiveAutoRounds = startMode === 'standby'
+    ? 0
+    : (resetChain ? 1 : lineage.consecutiveAutoRounds + 1);
   const title = formatRelayTitle(rawTitle, relayRound);
 
-  // 自动软交接防线：达到最大自动接力轮数且非 force 时拒绝继续自动接力
+  // 自动软交接防线：仅累计连续无人值守 continue 轮数；standby 收口会归零，resetChain 显式开新阶段
   if (
     triggerReason === 'auto_soft' &&
     args.force !== true &&
-    lineage.sourceRelayRound >= effConfig.maxAutoRelayRounds
+    !resetChain &&
+    lineage.consecutiveAutoRounds >= effConfig.maxAutoRelayRounds
   ) {
     throw new Error(
-      `AUTO_RELAY_LIMIT_REACHED: 当前接力轮数已达上限 (${lineage.sourceRelayRound}/${effConfig.maxAutoRelayRounds})；请转为人工确认或传 force: true。`
+      `AUTO_RELAY_LIMIT_REACHED: 连续自动接力轮数已达上限 (${lineage.consecutiveAutoRounds}/${effConfig.maxAutoRelayRounds})；请转为人工确认、传 resetChain: true 开启新阶段，或传 force: true。`
     );
   }
 
@@ -630,11 +652,12 @@ async function createHandoffLocked({
       truncateSmartMarkdown(rootOriginRequest, MAX_ROOT_GOAL_CHARS) ||
       extractRootGoalFromSummary(summaryMarkdown);
 
-  // 自动合并：链上既有约束 + 显式传参 + 第 5 节高信号硬约束
-  const autoConstraints = extractPinnedConstraintsFromSummary(summaryMarkdown, 8);
+  // 自动合并（新约束优先）：显式传参 > 本轮第 5 节高信号红线 > 链上既有约束（上限 16）
+  const autoConstraints = extractPinnedConstraintsFromSummary(summaryMarkdown, 10);
   const pinnedConstraints = mergeConstraints(
-    mergeConstraints(lineage.pinnedConstraints, args.pinnedConstraints),
-    autoConstraints
+    args.pinnedConstraints,
+    autoConstraints,
+    lineage.pinnedConstraints
   );
   const prevArchivePath = lineage.prevArchivePath || '';
   const anchoredSection = formatAnchoredGoalSection(
@@ -797,6 +820,7 @@ async function createHandoffLocked({
       sourceConversationId: sourceConversationId || null,
       rootConversationId: effectiveRoot,
       relayRound,
+      consecutiveAutoRounds: nextConsecutiveAutoRounds,
       title,
       archivePath,
       prevArchivePath,
@@ -810,35 +834,7 @@ async function createHandoffLocked({
     // 非阻断
   }
 
-  // 继承原会话侧栏元数据（group / pinned / starred）
-  const annotationsInherited = [];
-  if (inheritAnnotations && sourceConversationId) {
-    const annPatch = {};
-    if (typeof sourceAnnotations?.conversationGroupId === 'string' && sourceAnnotations.conversationGroupId) {
-      annPatch.conversationGroupId = sourceAnnotations.conversationGroupId;
-      annotationsInherited.push('conversationGroupId');
-    }
-    if (sourceAnnotations?.pinned === true) {
-      annPatch.pinned = true;
-      annotationsInherited.push('pinned');
-    }
-    if (sourceAnnotations?.starred === true) {
-      annPatch.starred = true;
-      annotationsInherited.push('starred');
-    }
-    if (Object.keys(annPatch).length > 0) {
-      try {
-        await callConversationService('UpdateConversation', {
-          conversationId: newConversationId,
-          annotations: annPatch,
-        });
-      } catch {
-        annotationsInherited.length = 0;
-      }
-    }
-  }
-
-  // 立即锁定来源会话（真实回报写入状态）
+  // 立即锁定来源会话（真实回报写入状态，先于外部网络/LS 副作用完成）
   let sourceLocked = false;
   let sourceLockError = null;
   if (sourceConversationId) {
@@ -868,9 +864,35 @@ async function createHandoffLocked({
     typeof args.archiveSource === 'boolean'
       ? args.archiveSource
       : effConfig.autoArchiveSource === true;
-  let sourceArchived = false;
-  let archiveSourceError = null;
-  let sourceTitleMarked = false;
+
+  // 三路互不依赖的外部副作用并行执行（继承新窗元数据 / 标记原窗 / 云端脱敏同步）
+  let inheritTask = Promise.resolve([]);
+  if (inheritAnnotations && sourceConversationId) {
+    const annPatch = {};
+    const keys = [];
+    if (typeof sourceAnnotations?.conversationGroupId === 'string' && sourceAnnotations.conversationGroupId) {
+      annPatch.conversationGroupId = sourceAnnotations.conversationGroupId;
+      keys.push('conversationGroupId');
+    }
+    if (sourceAnnotations?.pinned === true) {
+      annPatch.pinned = true;
+      keys.push('pinned');
+    }
+    if (sourceAnnotations?.starred === true) {
+      annPatch.starred = true;
+      keys.push('starred');
+    }
+    if (Object.keys(annPatch).length > 0) {
+      inheritTask = callConversationService('UpdateConversation', {
+        conversationId: newConversationId,
+        annotations: annPatch,
+      })
+        .then(() => keys)
+        .catch(() => []);
+    }
+  }
+
+  let srcUpdateTask = Promise.resolve({ archived: false, titleMarked: false, archiveError: null });
   if (sourceConversationId) {
     const srcUpdate = {};
     if (shouldArchiveSource) {
@@ -887,40 +909,61 @@ async function createHandoffLocked({
       }
     }
     if (Object.keys(srcUpdate).length > 0) {
-      try {
-        await callConversationService('UpdateConversation', {
-          conversationId: sourceConversationId,
-          annotations: srcUpdate,
-        });
-        if (srcUpdate.archived) sourceArchived = true;
-        if (srcUpdate.title || srcUpdate.tags) sourceTitleMarked = true;
-      } catch (err) {
-        if (shouldArchiveSource) {
-          archiveSourceError = err instanceof Error ? err.message : String(err);
-        }
-      }
+      srcUpdateTask = callConversationService('UpdateConversation', {
+        conversationId: sourceConversationId,
+        annotations: srcUpdate,
+      })
+        .then(() => ({
+          archived: Boolean(srcUpdate.archived),
+          titleMarked: Boolean(srcUpdate.title || srcUpdate.tags),
+          archiveError: null,
+        }))
+        .catch((err) => ({
+          archived: false,
+          titleMarked: false,
+          archiveError: shouldArchiveSource ? (err instanceof Error ? err.message : String(err)) : null,
+        }));
     }
   }
 
-  let cloudSyncResult = null;
-  if (effResolved.cloudSyncEnabled && config.cloudSync?.autoSync !== false) {
-    cloudSyncResult = await syncHandoffToCloud({
-      cloudSync: config.cloudSync,
-      enabledOverride: effResolved.cloudSyncEnabled,
-      projectId,
-      cwd: effectiveCwd,
-      gitSnapshot,
-      title,
-      relayRound,
-      rootConversationId: effectiveRoot,
-      newConversationId,
-      rootGoal,
-      pinnedConstraints,
-      summaryMarkdown,
-      startMode,
-      archiveFilename,
-    });
-  }
+  const cloudTask =
+    effResolved.cloudSyncEnabled && config.cloudSync?.autoSync !== false
+      ? syncHandoffToCloud({
+          cloudSync: config.cloudSync,
+          enabledOverride: effResolved.cloudSyncEnabled,
+          projectId,
+          cwd: effectiveCwd,
+          gitSnapshot,
+          title,
+          relayRound,
+          rootConversationId: effectiveRoot,
+          newConversationId,
+          rootGoal,
+          pinnedConstraints,
+          summaryMarkdown,
+          startMode,
+          archiveFilename,
+        })
+      : Promise.resolve(null);
+
+  const [inheritSettled, srcSettled, cloudSettled] = await Promise.allSettled([
+    inheritTask,
+    srcUpdateTask,
+    cloudTask,
+  ]);
+  const annotationsInherited = inheritSettled.status === 'fulfilled' ? inheritSettled.value : [];
+  const srcOutcome = srcSettled.status === 'fulfilled'
+    ? srcSettled.value
+    : { archived: false, titleMarked: false, archiveError: null };
+  const sourceArchived = srcOutcome.archived;
+  const sourceTitleMarked = srcOutcome.titleMarked;
+  const archiveSourceError = srcOutcome.archiveError;
+  const cloudSyncResult = cloudSettled.status === 'fulfilled'
+    ? cloudSettled.value
+    : {
+        synced: false,
+        error: cloudSettled.reason instanceof Error ? cloudSettled.reason.message : String(cloudSettled.reason),
+      };
 
   let prunedArchivesCount = 0;
   try {
@@ -939,6 +982,7 @@ async function createHandoffLocked({
     conversationId: newConversationId,
     title,
     relayRound,
+    consecutiveAutoRounds: nextConsecutiveAutoRounds,
     rootConversationId: effectiveRoot,
     ...(rootGoal ? { rootGoal } : {}),
     ...(pinnedConstraints.length > 0 ? { pinnedConstraints } : {}),
@@ -1025,6 +1069,7 @@ async function handleToolCall(name, rawArgs) {
       snoozeInfo,
       trajectorySteps,
       currentRelayRound: lineage.sourceRelayRound,
+      consecutiveAutoRounds: lineage.consecutiveAutoRounds,
       phase: 'status',
     });
     const goalCtx = convId ? extractUserGoalContextFromTranscript('', lineage.rootConversationId || convId) : { originRequest: '' };
@@ -1042,6 +1087,7 @@ async function handleToolCall(name, rawArgs) {
       triggeredReasons: decision.reasons,
       decision,
       relayRound: lineage.sourceRelayRound,
+      consecutiveAutoRounds: lineage.consecutiveAutoRounds,
       rootConversationId: lineage.rootConversationId || null,
       rootGoal: lineage.rootGoal || null,
       originRequestPreview: goalCtx.originRequest || null,
@@ -1056,6 +1102,8 @@ async function handleToolCall(name, rawArgs) {
       criticalTiersFired: Array.isArray(pending?.criticalTiersFired) ? pending.criticalTiersFired : [],
       autoBlockedReason: decision.autoBlockedReason || pending?.autoBlockedReason || null,
       lastDeferredReason: pending?.lastDeferredReason || null,
+      deferredCount: Number(pending?.deferredCount || 0),
+      midTurnCritCount: Number(pending?.midTurnCritCount || 0),
       lastBadgeKey: pending?.lastBadgeKey || null,
       snoozedUntilStep: snoozeInfo?.untilLlmStep || snoozeInfo?.untilStep || null,
       muted: Boolean(snoozeInfo?.muted),

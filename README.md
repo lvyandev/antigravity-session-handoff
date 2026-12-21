@@ -4,21 +4,23 @@ Antigravity 2.0 阶段交接与自动接力插件（`PreInvocation` + `Stop` + �
 
 长会话达到阈值时，在任务收尾空闲后自动（或按需弹窗确认）将上下文按 6 段式结构归档到本地 Markdown，透传链级锚定目标与 Artifact 清单，并在同一项目下开启继承模型、分组与标签的新对话，同时对原对话施加硬锁与 `[已交接] ` 侧栏标记。
 
-## v2.1 核心能力
+## v2.3 核心能力
 
-- **默认自动接力（`handoffMode: "auto"`，可切 `"ask"` / `"off"`）**：
-  - `Stop` Hook 仅在 `NO_TOOL_CALL`、`fullyIdle === true` 且 `!continuationActive` 时触发；先轻量扫描 `transcriptPath` 末尾 16 KB，若正以待决策问句或 `RequestFeedback` 收尾则**零 token 延后**；
-  - 软阈值（主会话上下文 `≥ 55%` 或主会话 `≥ 120` 步）收尾自动交接；
-  - 区分 `startMode: "standby"`（仅执行 1 次轻量确认回合，不调工具不改文件）与 `"continue"`（有未完任务/无人值守计划时立即接续）。
-- **毫秒级主会话 SQLite 直读（去子代理污染）**：
-  - 搭配 `usage-monitor` 时直接只读查询 `trajectory_store.sqlite`（跨 `antigravity` / `antigravity-ide` / `antigravity-cli` 自适应，无子进程超时，Node `< 22` 可回退 `sqlite3` CLI）；
+- **默认自动接力（`handoffMode: "auto"`，可切 `"ask"` / `"off"`）+ 自包含单轮契约**：
+  - `Stop` Hook 仅在 `NO_TOOL_CALL`、`fullyIdle === true` 且 `!continuationActive` 时触发；先扫描 `transcript.jsonl` 末尾 `64 KB`（覆盖末尾 5 行中文多行待拍板短语、近 3 行非代码问号与 `RequestFeedback`），命中则**零 token 延后**并累计 `deferredCount`；
+  - Hook 内联精确 `call_mcp_tool` 参数契约，无需再读 `SKILL.md` 或 schema 文件，将交接压回单轮；
+  - 软阈值（主会话上下文 `≥ 55%` 或主会话 `≥ 120` 步，`minRelayIntervalSteps: 3`）收尾自动交接；
+  - 区分 `startMode: "standby"`（输出精炼「交接接收卡片」，不调工具不改文件，并重置连续自动轮数）与 `"continue"`（有未完任务/无人值守计划时立即接续）。
+- **毫秒级主会话 SQLite 直读 + 双极速 POSIX 闸门**：
+  - 搭配 `usage-monitor` 时直接只读查询 `trajectory_store.sqlite`（跨 `antigravity` / `antigravity-ide` / `antigravity-cli` 自适应，无子进程超时，Node `< 22` 可回退 `sqlite3` CLI），解析 `workspaceUri` 供 `projectOverrides` 零 HTTP 匹配；
   - 严格隔离主会话 `usedPct` 与 `mainStepCount`，自动跳过 `parentConversationId` 子代理会话；
-  - `PreInvocation` 仅在跨越阶梯危险线（默认 `[80, 88, 93]%`）时注入极简 `<session-handoff-critical>`，并通过 `metadata.user_markdown` 渲染零 token 内联状态徽章（接近阈值 / 压缩复位 / 保护上限 / 硬锁定）。
-- **极速硬锁、防衰减接力链与侧栏体验**：
-  - `PreToolUse` 通过 `locked/<convId>` 标记 + POSIX 快速闸门 `scripts/handoff-pretool-fast.sh`（macOS/Linux 均值 ~53 ms，相比 Node 冷启动 ~209 ms 提速约 4×；Windows `install.ps1` 自动切换 Node）；锁定会话仅放行纯只读工具（不含 `prune_handoffs`）与「仅含 `reopenConversationId`」的解锁调用；
-  - 自动接力护栏：`maxAutoRelayRounds`（默认 `5`）与 `minRelayIntervalSteps`（默认 `10`）；解锁 `reopen` 自动附带短暂静默缓冲防同轮回锁并恢复原对话标题/标签；
-  - `defaultModel: "inherit"`（实测 `CreateConversation` 直接接受 `gemini-helium-xhigh` 等 `modelName` slug；无效模型 HTTP 400/404/422 平滑回退 `"pro"`）；默认继承 `conversationGroupId`、`tags`、`pinned`、`starred`；
-  - `chains.json` 持久化 `rootGoal`、`pinnedConstraints`、`prevArchivePath`（防多轮传话衰减），自动附带 `cwd` 只读 Git 快照与 Artifact 产物清单；`list_handoffs` 支持 `projectId` / `rootConversationId` 过滤与 `groupByRoot: true`；默认 `markSourceTitle: true` 给原对话加 `[已交接] ` 前缀与 `handed-off` 标签。
+  - `PreInvocation` 经 `scripts/handoff-preinv-fast.sh` 在首步与轮内每 5 步检查阶梯危险线（默认 `[80, 88, 93]%`），跳过 80% 无关轮内 Node 冷启动，防止单轮长自治任务冲爆上下文；仅在 `thresholdReached === true` 且达连续轮数上限时才显示保护上限徽章（消除新窗 0 步误报 `min_relay_interval_not_met`）。
+- **极速硬锁、防目标泛化与可选跨设备同步**：
+  - `PreToolUse` 通过 `locked/<convId>` 标记 + `scripts/handoff-pretool-fast.sh`（Windows `install.ps1` 自动将两处 `.sh` 闸门切换为 Node）；锁定会话仅放行纯只读工具（不含 `prune_handoffs`）与「仅含 `reopenConversationId`」的解锁调用；
+  - **连续自动轮数与 `resetChain`**：`maxAutoRelayRounds`（默认 `5`）仅统计连续 `continue` 轮次（`standby` 收口归零，新任务可传 `resetChain: true` 重置链）；撞上限时在软阈值优雅发起 1 次 `ask_question`（冷却防刷屏）；
+  - **1 MB 尾部预筛 + `@[Quote]` 清洗 + 新约束优先**：预筛提取 `originRequest` 与近期修正指令（兼容 `<ADDITIONAL_METADATA>` 引用文本提取）；`pinnedConstraints` 扩容至 16 条且本轮新红线优先；分级质量闸门首轮拦截空洞总结 1 次（重试或 `auto_critical` 放行）；
+  - **并行副作用与内部 `scratch` 排除**：本地锁盘后并行执行元数据继承、原窗标记与可选 `cloudSync`（默认关闭，仅从 `0600` `tokenFile` 读凭证，严格隔离 `personal`/`work` 域并跳过 Antigravity 内部 `scratch` 目录）；
+  - `defaultModel: "inherit"`（无效模型 HTTP 400/404/422 平滑回退 `"pro"`）；默认继承 `conversationGroupId`、`tags`、`pinned`、`starred`；默认 `markSourceTitle: true` 给原对话加 `[已交接] ` 前缀与 `handed-off` 标签。
 
 ## 环境要求
 
@@ -79,10 +81,10 @@ cd antigravity-session-handoff
 
 | 工具名 | 用途 |
 | :--- | :--- |
-| `handoff_status` | 查看配置、护栏、主会话指标、接力链、`resolvedModelPreview`、`lastDeferredReason` 与统一判定 `decision` |
-| `handoff_configure` | 切换 `handoffMode` / `userBadgesEnabled` / `markSourceTitle` / 阈值 / 护栏，或 `snooze` / `mute` / `unmute` / `reopen` |
-| `create_handoff_conversation` | 校验并归档摘要、透传 `rootGoal` / `pinnedConstraints`、附带 Artifact 与 Git 快照、写 `chains.json` 并建窗 |
-| `list_handoffs` | 查看近期归档，支持 `projectId` / `rootConversationId` 过滤与 `groupByRoot: true` 接力链分组视图 |
+| `handoff_status` | 查看配置、护栏、主会话指标、接力链、`consecutiveAutoRounds`、`deferredCount`、`midTurnCritCount`、`resolvedModelPreview`、`lastDeferredReason` 与统一判定 `decision` |
+| `handoff_configure` | 切换 `handoffMode` / `userBadgesEnabled` / `markSourceTitle` / 阈值 / 护栏 / `projectOverrides` / `cloudSync`，或 `snooze` / `mute` / `unmute` / `reopen` |
+| `create_handoff_conversation` | 分级校验并归档摘要、支持 `resetChain`、透传 `rootGoal` / 新优先 `pinnedConstraints`、附带 Artifact 与 Git 快照、写 `chains.json`、并行副作用并建窗 |
+| `list_handoffs` | 查看近期归档，支持 `projectId` / `rootConversationId` 过滤、`groupByRoot: true` 接力链视图及 `includeCloud: true` 跨设备云端合并 |
 | `prune_handoffs` | 清理过期 markdown 归档、状态文件、死锁目录与孤儿 `locked/` 标记（保留 `chains.json`） |
 
 核心默认配置（`config.json`）：
@@ -99,8 +101,8 @@ cd antigravity-session-handoff
 | `costUsdThreshold` | `15` | 主会话估算费用阈值（USD） |
 | `costTriggerEnabled` | `false` | 是否允许费用阈值触发交接 |
 | `criticalContextTiers` | `[80, 88, 93]` | 阶梯危险线（每跨新档打破冷却） |
-| `maxAutoRelayRounds` | `5` | 连续自动接力轮数上限（超限降级人工询问） |
-| `minRelayIntervalSteps` | `10` | 接力后再次自动接力的最小主步数间隔 |
+| `maxAutoRelayRounds` | `5` | 连续无人值守 `continue` 自动接力轮数上限（`standby` 归零，超限软阈值转人工询问） |
+| `minRelayIntervalSteps` | `3` | 接力后再次自动接力的最小主步数间隔（仅防退化乒乓） |
 | `defaultModel` | `"inherit"` | 默认继承原会话模型（无效时平滑回退 `"pro"`） |
 | `inheritAnnotations` | `true` | 继承 `conversationGroupId`、`tags`、`pinned`、`starred` |
 | `autoArchiveSource` | `false` | 交接后是否自动归档原对话 |

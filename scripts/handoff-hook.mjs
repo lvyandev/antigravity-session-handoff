@@ -42,9 +42,9 @@ function buildLockedMessage(conversationId, info) {
   ].join('\n');
 }
 
-/** 仅在新跨越危险阶梯线（如 80%/88%/93%）时注入极简紧急提示，避免长文本污染上下文 */
+/** 仅在新跨越危险阶梯线（如 80%/88%/93%）时注入极简自包含提示，避免长文本与多轮读 schema */
 function buildCriticalMessage({ conversationId, decision, cwd, rootGoal, pinnedConstraints }) {
-  const cwdHint = cwd ? `, cwd: "${cwd}"` : '';
+  const cwdArg = cwd ? `, "cwd": "${cwd}"` : '';
   const anchorLines = [];
   if (rootGoal) anchorLines.push(`锚定原始目标（勿被子任务覆盖）：${truncateSmartMarkdown(rootGoal, 200)}`);
   if (Array.isArray(pinnedConstraints) && pinnedConstraints.length > 0) {
@@ -55,7 +55,8 @@ function buildCriticalMessage({ conversationId, decision, cwd, rootGoal, pinnedC
       '<session-handoff-critical>',
       `紧急接力（${decision.metricShort}）：${decision.reasons[0] || '突破危险线'}。`,
       ...anchorLines,
-      `完成当前最小原子步骤后勿再开新子任务；立即整理 6 段式摘要（第 1 节拆出「原始目标」与「当前阶段」，保留精确路径/ID/验收标准/已否决方案）并调用 create_handoff_conversation（sourceConversationId: "${conversationId}"${cwdHint}, triggerReason: "auto_critical", startMode: "continue" 或已完结时 "standby"），返回链接即停。`,
+      '完成当前最小原子步骤后勿再开新子任务；直接单轮调用 call_mcp_tool（本指令已自包含完整参数，无需读取 SKILL.md 或 schema 文件）：',
+      `ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(无接力前缀)","summaryMarkdown":"6段结构: ## 1. 目标与背景(原始目标+验收标准+当前阶段) / ## 2. 已完成成果与关键文件 / ## 3. 真实验证结果 / ## 4. 未完成事项与阻塞点 / ## 5. 关键约束与避坑 / ## 6. 新会话第一步动作","sourceConversationId":"${conversationId}"${cwdArg},"triggerReason":"auto_critical","startMode":"continue 或已完结时 standby"}。返回 HANDOFF_COMPLETE 后仅回复新链接即停。`,
       '</session-handoff-critical>',
     ].join('\n');
   }
@@ -82,8 +83,11 @@ async function main() {
     return emit();
   }
 
-  // 仅在每轮用户输入开始时运行（invocationNum === 0），避免同轮工具循环重复注入
-  if (Number(input?.invocationNum) !== 0) return emit();
+  // invocationNum === 0 执行完整流程；轮内每 5 次调用执行一次轻量危险阶梯线检查
+  const invNum = Number(input?.invocationNum ?? 0);
+  const isTurnStart = invNum === 0;
+  const isMidTurnCheck = Number.isInteger(invNum) && invNum > 0 && invNum % 5 === 0;
+  if (!isTurnStart && !isMidTurnCheck) return emit();
 
   const conversationId = String(input?.conversationId || '').trim();
   if (!conversationId) return emit();
@@ -91,9 +95,10 @@ async function main() {
   const config = loadConfig();
   const badgesEnabled = config.userBadgesEnabled !== false;
 
-  // 交接锁优先于开关与模式
+  // 交接锁优先于开关与模式（轮内跳过重复注入，首步与 PreToolUse 已硬拦截）
   const handed = config.handedOff?.[conversationId];
   if (handed?.newConversationId) {
+    if (isMidTurnCheck) return emit();
     const t = handed.title || handed.newConversationId;
     const badge = badgesEnabled
       ? `> 🔒 **Session Handoff**：原对话已硬锁定，请前往 [${t}](conversation://${handed.newConversationId}) 继续。`
@@ -104,7 +109,7 @@ async function main() {
   const state = readPendingState(conversationId);
   const rawModel = String(input?.modelName || '').trim();
   const seenModel = rawModel && rawModel.toLowerCase() !== 'auto' ? rawModel : '';
-  const modelChanged = Boolean(seenModel && state?.lastSeenModelName !== seenModel);
+  const modelChanged = Boolean(isTurnStart && seenModel && state?.lastSeenModelName !== seenModel);
 
   const persistState = (patch) => {
     try {
@@ -157,21 +162,27 @@ async function main() {
     snoozeInfo,
     trajectorySteps,
     currentRelayRound: lineage.sourceRelayRound,
+    consecutiveAutoRounds: lineage.consecutiveAutoRounds,
     phase: 'pre',
   });
 
   // 零 token 用户可见徽章（模型完全不可见，仅在状态跃迁时渲染一次）
   let userBadge = '';
   let nextBadgeKey = String(state?.lastBadgeKey || '');
-  if (effCfg.userBadgesEnabled !== false) {
+  if (isTurnStart && effCfg.userBadgesEnabled !== false) {
     if (decision.compactionReset && metrics.usedPct !== null) {
       nextBadgeKey = `compaction:${Math.floor(metrics.usedPct)}`;
       userBadge = `> ♻️ **Session Handoff**：检测到上下文压缩回落（当前 **${metrics.usedPct.toFixed(1)}%**），已自动复位告警计数与阶梯状态。`;
-    } else if (decision.autoBlockedReason && effCfg.handoffMode === 'auto') {
-      const bk = `blocked:${decision.autoBlockedReason}`;
+    } else if (
+      decision.thresholdReached &&
+      decision.autoBlockedReason &&
+      decision.autoBlockedReason.startsWith('max_auto_relay_rounds_reached') &&
+      effCfg.handoffMode === 'auto'
+    ) {
+      const bk = 'blocked:max_auto_relay_rounds';
       if (state?.lastBadgeKey !== bk) {
         nextBadgeKey = bk;
-        userBadge = `> ⏸️ **Session Handoff**：已达自动接力保护上限（\`${decision.autoBlockedReason}\`），软阈值将静默、危险线转人工确认。`;
+        userBadge = `> ⏸️ **Session Handoff**：连续自动接力已达上限（\`${decision.autoBlockedReason}\`），软阈值将询问确认、危险线转人工拍板。`;
       }
     } else if (
       !decision.shouldTrigger &&
@@ -204,7 +215,7 @@ async function main() {
   }
 
   if (!decision.shouldTrigger) {
-    if (modelChanged || trajChanged || badgeChanged) {
+    if (isTurnStart && (modelChanged || trajChanged || badgeChanged)) {
       persistState({
         ...(trajChanged ? { lastSeenTrajectorySteps: trajectorySteps } : {}),
         ...(badgeChanged ? { lastBadgeKey: nextBadgeKey } : {}),
@@ -227,6 +238,7 @@ async function main() {
     lastTriggerMode: decision.triggerKind,
     autoBlockedReason: decision.autoBlockedReason,
     reasons: decision.reasons,
+    ...(isMidTurnCheck ? { midTurnCritCount: Number(state?.midTurnCritCount || 0) + 1 } : {}),
     ...(critBadge ? { lastBadgeKey: `crit:${decision.crossedCriticalTier ?? 'delta'}` } : {}),
   });
 
