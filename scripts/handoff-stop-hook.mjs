@@ -58,7 +58,7 @@ function buildAutoStopReason({ conversationId, decision, cwd, artifactDirectoryP
     `     ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(勿带接力前缀)","summaryMarkdown":"按实际信息量编写6段摘要（一般800-2500字；简单任务不注水，复杂任务严禁删减待选选项、方案差异、关键参数与Issue/commit/mem ID）","sourceConversationId":"${conversationId}"${cwdArg}${artArg},"triggerReason":"${decision.triggerKind}","startMode":"standby 或 continue"}`,
     '   - `summaryMarkdown` 固定 6 段标题（严禁泛化措辞如「相关文件/继续优化」）：',
     '     `## 1. 目标与背景`（拆出 `原始目标` + 验收标准 与 `当前阶段`）/ `## 2. 已完成成果与关键文件`（完整精确路径与全部 commit/Issue/PR/mem ID）/ `## 3. 真实验证结果`（含全部未覆盖边界）/ `## 4. 未完成事项与阻塞点`（**原样保留上轮列给用户的全部待选选项、方案差异/参数与推荐标识，严禁合并省略**）/ `## 5. 关键约束与避坑`（决策/已否决方案/红线）/ `## 6. 新会话第一步动作`（`standby` 时保留完整待选选项清单）。',
-    '   - 本轮任务已阶段收口无后续自动项传 `"standby"`（新窗输出信息完整的接收卡片后待命）；仍有未完任务/无人值守计划传 `"continue"`。',
+    '   - 本轮任务已阶段收口无后续自动项传 `"standby"`（新窗仅输出极简现状收口与完整待选选项清单后待命）；仍有未完任务/无人值守计划传 `"continue"`。',
     '   - 返回 `HANDOFF_COMPLETE` 后立即停止，仅回复新会话链接、接力轮数与 1 句状态。',
     '</session-handoff-auto>',
   ].join('\n');
@@ -162,7 +162,20 @@ async function main() {
     if (!decision.shouldTrigger) return allowStop();
   }
 
-  if (!decision.shouldTrigger) return allowStop();
+  if (!decision.shouldTrigger) {
+    if (decision.softStopSkipped && state?.lastDeferredReason !== 'soft_stop_standby_skipped') {
+      try {
+        writePendingState(conversationId, {
+          ...state,
+          lastDeferredReason: 'soft_stop_standby_skipped',
+          lastDeferredAt: new Date().toISOString(),
+        });
+      } catch {
+        // ignore
+      }
+    }
+    return allowStop();
+  }
 
   // 仅在刚开新窗且未达最小防乒乓间隔时静默放行；连续轮数达上限时走 ask 模式在软阈值干净询问 1 次（冷却防刷屏）
   if (

@@ -43,7 +43,7 @@ function buildLockedMessage(conversationId, info) {
 }
 
 /** 仅在新跨越危险阶梯线（如 80%/88%/93%）时注入极简自包含提示，避免长文本与多轮读 schema */
-function buildCriticalMessage({ conversationId, decision, cwd, rootGoal, pinnedConstraints }) {
+function buildCriticalMessage({ conversationId, decision, config, cwd, rootGoal, pinnedConstraints }) {
   const cwdArg = cwd ? `, "cwd": "${cwd}"` : '';
   const anchorLines = [];
   if (rootGoal) anchorLines.push(`锚定原始目标（勿被子任务覆盖）：${truncateSmartMarkdown(rootGoal, 200)}`);
@@ -53,24 +53,39 @@ function buildCriticalMessage({ conversationId, decision, cwd, rootGoal, pinnedC
       .map((c) => truncateSmartMarkdown(c, 120));
     anchorLines.push(`跨轮硬约束：${compactConstraints.join('；')}`);
   }
+  const highTier = Array.isArray(config?.criticalContextTiers) && config.criticalContextTiers.length > 1
+    ? config.criticalContextTiers[1]
+    : 88;
+  const bgGuardLine =
+    `后台任务护栏：若仍有运行中的后台命令或子代理，未达高危档（<${highTier}%）时务必先等全部后台回调收齐结果后再交接（避免旧窗锁后丢结果、新窗同目录撞锁重跑）；若已 ≥${highTier}% 须立即逃生，先 manage_task(kill) 终止会与新窗写盘冲突的构建/测试任务再交接。`;
+  const selfContainedToolCall =
+    `ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(无接力前缀)","summaryMarkdown":"6段结构（保留全部关键commit/Issue/mem ID与待选选项，不删关键参数）: ## 1. 目标与背景(原始目标+验收标准+当前阶段) / ## 2. 已完成成果与关键文件 / ## 3. 真实验证结果 / ## 4. 未完成事项与阻塞点(保留待选选项与差异) / ## 5. 关键约束与避坑 / ## 6. 新会话第一步动作","sourceConversationId":"${conversationId}"${cwdArg},"triggerReason":"${decision.triggerKind === 'auto_critical' ? 'auto_critical' : 'ask'}","startMode":"continue 或已完结时 standby"}`;
+
   if (decision.triggerKind === 'auto_critical') {
     return [
       '<session-handoff-critical>',
       `紧急接力（${decision.metricShort}）：${decision.reasons[0] || '突破危险线'}。`,
       ...anchorLines,
+      bgGuardLine,
       '完成当前最小原子步骤后勿再开新子任务；直接单轮调用 call_mcp_tool（本指令已自包含完整参数，无需读取 SKILL.md 或 schema 文件）：',
-      `ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(无接力前缀)","summaryMarkdown":"6段结构（保留全部关键commit/Issue/mem ID与待选选项，不删关键参数）: ## 1. 目标与背景(原始目标+验收标准+当前阶段) / ## 2. 已完成成果与关键文件 / ## 3. 真实验证结果 / ## 4. 未完成事项与阻塞点(保留待选选项与差异) / ## 5. 关键约束与避坑 / ## 6. 新会话第一步动作","sourceConversationId":"${conversationId}"${cwdArg},"triggerReason":"auto_critical","startMode":"continue 或已完结时 standby"}。返回 HANDOFF_COMPLETE 后仅回复新链接即停。`,
+      `${selfContainedToolCall}。返回 HANDOFF_COMPLETE 后仅回复新链接即停。`,
       '</session-handoff-critical>',
     ].join('\n');
   }
   const blockNote = decision.autoBlockedReason
     ? `（自动接力已保护暂停：${decision.autoBlockedReason}）`
     : '';
+  const cooldownSteps = Number(config?.cooldownSteps || 60);
   return [
     '<session-handoff-critical>',
     `危险线提醒${blockNote}（${decision.metricShort}）：${decision.reasons[0] || '突破危险线'}。`,
     ...anchorLines,
+    bgGuardLine,
     '完成当前原子步骤后，单独发起一次只含交接问题的 ask_question（立即交接 / 忽略本次 / 本会话不再提醒），未经确认勿自动开新窗。',
+    '用户确认后直接单轮调用 call_mcp_tool（本指令已自包含完整参数，**无需读取 SKILL.md 或 schema 文件**）：',
+    `- 确认交接 → ${selfContainedToolCall}，返回 HANDOFF_COMPLETE 后仅回复新链接即停。`,
+    `- 忽略本次 → ServerName="session-handoff_handoff", ToolName="handoff_configure", Arguments={"snoozeConversationId":"${conversationId}","snoozeSteps":${cooldownSteps}}`,
+    `- 不再提醒 → ServerName="session-handoff_handoff", ToolName="handoff_configure", Arguments={"muteConversationId":"${conversationId}"}`,
     '</session-handoff-critical>',
   ].join('\n');
 }
@@ -191,6 +206,20 @@ async function main() {
       !decision.shouldTrigger &&
       metrics.matched &&
       metrics.usedPct !== null &&
+      metrics.usedPct >= effCfg.contextPctThreshold &&
+      metrics.usedPct < effCfg.criticalContextTiers[0] &&
+      effCfg.handoffMode === 'auto' &&
+      effCfg.autoStandbyOnSoftStop !== true
+    ) {
+      const bk = `soft:${effCfg.contextPctThreshold}`;
+      if (state?.lastBadgeKey !== bk) {
+        nextBadgeKey = bk;
+        userBadge = `> 📊 **Session Handoff**：主会话上下文已达 **${metrics.usedPct.toFixed(1)}%**（达软阈值 ${effCfg.contextPctThreshold}%，收口不自动开空窗；可随时喊「交接」，达 ${effCfg.criticalContextTiers[0]}% 自动接力）。`;
+      }
+    } else if (
+      !decision.shouldTrigger &&
+      metrics.matched &&
+      metrics.usedPct !== null &&
       metrics.usedPct >= Math.max(40, effCfg.contextPctThreshold - 10) &&
       metrics.usedPct < effCfg.contextPctThreshold
     ) {
@@ -254,6 +283,7 @@ async function main() {
     buildCriticalMessage({
       conversationId,
       decision,
+      config: effCfg,
       cwd,
       rootGoal: anchoredGoal,
       pinnedConstraints: lineage.pinnedConstraints,

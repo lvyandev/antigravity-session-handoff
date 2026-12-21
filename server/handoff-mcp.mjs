@@ -29,6 +29,7 @@ import {
   loadChains,
   loadConfig,
   MAX_ROOT_GOAL_CHARS,
+  mergePinnedConstraints,
   parseHandoffHeader,
   pruneHandoffArchives,
   readJsonSafe,
@@ -238,7 +239,11 @@ const TOOLS = [
         },
         autoArchiveSource: {
           type: 'boolean',
-          description: 'Automatically archive the source conversation after handoff (default false).',
+          description: 'Automatically archive the source conversation after handoff (default true; restored on reopen).',
+        },
+        autoStandbyOnSoftStop: {
+          type: 'boolean',
+          description: 'When handoffMode is "auto", whether soft-threshold Stop (55%-79%, non-critical) should auto-open a standby conversation after a finished turn (default false to avoid idle standby tabs).',
         },
         snoozeConversationId: {
           type: 'string',
@@ -531,21 +536,7 @@ function formatAnchoredGoalSection(rootGoal, pinnedConstraints, prevArchivePath,
 }
 
 function mergeConstraints(priorityList, ...otherLists) {
-  const out = [];
-  const seen = new Set();
-  for (const src of [priorityList, ...otherLists]) {
-    const arr = Array.isArray(src) ? src : [];
-    for (const raw of arr) {
-      const clean = String(raw || '').replace(/^\s*[-*•]\s*/, '').trim().slice(0, 240);
-      if (!clean) continue;
-      const key = clean.toLowerCase().replace(/\s+/g, ' ');
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(clean);
-      if (out.length >= 16) return out;
-    }
-  }
-  return out;
+  return mergePinnedConstraints(priorityList, ...otherLists, { maxItems: 16 });
 }
 
 async function createConversationWithModelFallback(createBodyBase, modelCandidates) {
@@ -815,10 +806,10 @@ async function createHandoffLocked({
   promptLines.push('', '---', '');
   if (startMode === 'standby') {
     promptLines.push(
-      '【交接归档待命】上一阶段任务已收口，当前进入待命状态。本轮请**不要调用任何工具、不要修改任何文件、不要开始执行任务**，改为输出一张结构清晰、**信息完整不丢细节**的「交接接收卡片」后等待用户拍板：',
-      '1. **已接收状态与关键成果**：确认原始目标锚点与上轮收口结论，**完整保留所有关键 commit、Issue/PR ID、记忆 ID 与主要产出**（按实际要点列清，不要强行压成一句话）；',
-      '2. **待选选项 / 可选下一步**：对照第 4/6 节及「上轮收尾待选选项与提示原文兜底」（如有），**按实际数量完整列出全部待选选项与待办**，保留原编号、核心差异/关键参数与推荐标识，**严禁删减或合并选项**；',
-      '3. **未覆盖边界与硬红线**：完整列出第 3/5 节中所有重要未覆盖边界、阻塞前置与硬红线（无则省略）。'
+      '【交接归档待命】上一阶段已收口，当前待命。本轮请**不要调用任何工具、不要修改任何文件**；以上成果明细、运行态与硬红线你已内化留存即可，**严禁在回复中复读历史流水账或长篇红线**。请仅输出一张极简首屏卡片（除待选选项本身外控制在 6–10 行内）：',
+      '1. **现状收口**：1–2 句话点明已接续的主题结论与最新核心锚点（仅放最关键的 1–2 个 commit/Issue/版本号，其余明细已在归档中无需列举）；',
+      '2. **待选选项 / 下一步**：对照第 4/6 节及「上轮收尾待选选项与提示原文兜底」（如有），**按原编号完整保留全部待选选项、核心差异/参数与推荐标识（严禁删减或合并选项）**；若已全部完结无待拍板项，仅用 1 句说明「无必做项，可直接收工或下达新指令」；',
+      '3. **归档入口**：附 1 行本地交接归档 clickable 链接，仅在存在高风险阻塞前置时顺带提 1 句，其余历史明细/运行态/硬红线全部省略不复述。'
     );
   } else {
     promptLines.push(
@@ -971,7 +962,8 @@ async function createHandoffLocked({
     const srcUpdate = {};
     if (shouldArchiveSource) {
       srcUpdate.archived = true;
-    } else if (effConfig.markSourceTitle !== false) {
+    }
+    if (effConfig.markSourceTitle !== false) {
       const cleanSrcTitle = stripHandedOffPrefix(sourceTitle);
       if (cleanSrcTitle && !sourceTitle.startsWith(HANDED_OFF_TITLE_PREFIX)) {
         srcUpdate.title = `${HANDED_OFF_TITLE_PREFIX}${cleanSrcTitle}`;
@@ -1049,7 +1041,7 @@ async function createHandoffLocked({
 
   const startModeNote =
     startMode === 'standby'
-      ? '新窗已创建为待命模式：将仅执行 1 次轻量确认回合（不调用工具、不修改文件，输出接收确认、待办清单与关键红线）。'
+      ? '新窗已创建为待命模式：将仅执行 1 次轻量确认回合（不调用工具、不修改文件，输出极简现状收口与完整待选选项清单，不复读历史流水账与红线）。'
       : '新窗已创建为接续模式：将基于交接上下文与锚定目标立即继续推进后续工作。';
 
   return {
@@ -1242,6 +1234,9 @@ async function handleToolCall(name, rawArgs) {
     if (typeof args.autoArchiveSource === 'boolean') {
       patch.autoArchiveSource = args.autoArchiveSource;
     }
+    if (typeof args.autoStandbyOnSoftStop === 'boolean') {
+      patch.autoStandbyOnSoftStop = args.autoStandbyOnSoftStop;
+    }
     if (args.projectOverrides && typeof args.projectOverrides === 'object' && !Array.isArray(args.projectOverrides)) {
       patch.projectOverrides = args.projectOverrides;
     }
@@ -1315,7 +1310,7 @@ async function handleToolCall(name, rawArgs) {
           updatedAt: new Date().toISOString(),
         };
       }
-      // 尽力恢复原对话标题与移除 handed-off 标签
+      // 尽力恢复原对话标题、移除 handed-off 标签并取消归档
       try {
         const srcConv = await callConversationService('GetConversation', { conversationId: reopenId });
         const curTitle = String(srcConv?.annotations?.title || '').trim();
@@ -1326,6 +1321,9 @@ async function handleToolCall(name, rawArgs) {
         }
         if (curTags.includes('handed-off')) {
           annPatch.tags = curTags.filter((t) => t !== 'handed-off');
+        }
+        if (srcConv?.annotations?.archived === true) {
+          annPatch.archived = false;
         }
         if (Object.keys(annPatch).length > 0) {
           await callConversationService('UpdateConversation', {
@@ -1349,7 +1347,15 @@ async function handleToolCall(name, rawArgs) {
     if (reopenId) resolvePendingState(reopenId, 'reopen');
     return {
       updated: true,
-      config: updated,
+      config: compactConfigForStatus(updated),
+      ...(snoozeConvId ? { snoozedEntry: updated.snoozed?.[snoozeConvId] || null } : {}),
+      ...(muteId ? { mutedEntry: updated.snoozed?.[muteId] || null } : {}),
+      ...(reopenId
+        ? {
+            reopenedConversationId: reopenId,
+            snoozedEntry: updated.snoozed?.[reopenId] || null,
+          }
+        : {}),
     };
   }
 

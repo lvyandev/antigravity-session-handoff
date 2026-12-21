@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import {
   acquireHandoffLock,
   callConversationService,
+  cleanConstraintText,
   collectArtifactFiles,
   collectGitSnapshot,
   DEFAULT_CONFIG,
@@ -35,6 +36,7 @@ import {
   getConversationMetrics,
   loadChains,
   loadConfig,
+  mergePinnedConstraints,
   normalizeConfig,
   pruneHandoffArchives,
   readPendingState,
@@ -277,6 +279,8 @@ describe('session-handoff v2 config & locking', () => {
     assert.deepEqual([...DEFAULT_CONFIG.criticalContextTiers], [80, 88, 93]);
     assert.equal(DEFAULT_CONFIG.costTriggerEnabled, false);
     assert.equal(DEFAULT_CONFIG.minRelayIntervalSteps, 3);
+    assert.equal(DEFAULT_CONFIG.autoArchiveSource, true);
+    assert.equal(DEFAULT_CONFIG.autoStandbyOnSoftStop, false);
 
     // Legacy criticalContextPct override keeps higher default tiers
     const legacy = normalizeConfig({ criticalContextPct: 85 });
@@ -439,9 +443,31 @@ describe('evaluateHandoffDecision state machine', () => {
     assert.equal(preSoft.thresholdReached, true);
     assert.equal(preSoft.shouldTrigger, false);
 
-    // Stop triggers auto_soft on 58%
-    const stopSoft = evaluateHandoffDecision({
+    // Default autoStandbyOnSoftStop=false skips soft stop at 58% cleanly
+    const stopSoftSkipped = evaluateHandoffDecision({
       config: cfg,
+      metrics: { matched: true, usedPct: 58, mainStepCount: 40 },
+      state: {},
+      phase: 'stop',
+    });
+    assert.equal(stopSoftSkipped.thresholdReached, true);
+    assert.equal(stopSoftSkipped.shouldTrigger, false);
+    assert.equal(stopSoftSkipped.softStopSkipped, true);
+
+    // Critical stop (81%) still triggers auto_critical even when autoStandbyOnSoftStop=false
+    const stopCrit = evaluateHandoffDecision({
+      config: cfg,
+      metrics: { matched: true, usedPct: 81, mainStepCount: 40 },
+      state: {},
+      phase: 'stop',
+    });
+    assert.equal(stopCrit.shouldTrigger, true);
+    assert.equal(stopCrit.triggerKind, 'auto_critical');
+
+    // Opt-in autoStandbyOnSoftStop=true triggers auto_soft on 58%
+    const cfgAutoSoft = normalizeConfig({ ...cfg, autoStandbyOnSoftStop: true });
+    const stopSoft = evaluateHandoffDecision({
+      config: cfgAutoSoft,
       metrics: { matched: true, usedPct: 58, mainStepCount: 40 },
       state: {},
       phase: 'stop',
@@ -489,9 +515,9 @@ describe('evaluateHandoffDecision state machine', () => {
     assert.equal(compacted.shouldTrigger, false);
     assert.deepEqual(compacted.nextCriticalTiersFired, []);
 
-    // Auto-relay round cap falls back to ask mode
+    // Auto-relay round cap falls back to ask mode (when soft stop is enabled)
     const capped = evaluateHandoffDecision({
-      config: cfg,
+      config: cfgAutoSoft,
       metrics: { matched: true, usedPct: 60, mainStepCount: 50 },
       currentRelayRound: 3,
       phase: 'stop',
@@ -501,7 +527,7 @@ describe('evaluateHandoffDecision state machine', () => {
 
     // Min relay interval protects fresh relayed conversation on soft threshold
     const tooSoon = evaluateHandoffDecision({
-      config: cfg,
+      config: cfgAutoSoft,
       metrics: { matched: true, usedPct: 60, mainStepCount: 3 },
       currentRelayRound: 1,
       phase: 'stop',
@@ -511,7 +537,7 @@ describe('evaluateHandoffDecision state machine', () => {
 
     // Snooze does NOT mix llm untilStep against trajectory steps by 3x
     const noMix = evaluateHandoffDecision({
-      config: cfg,
+      config: cfgAutoSoft,
       metrics: { matched: false, available: false },
       snoozeInfo: { muted: false, basis: 'llm', untilLlmStep: 200, untilStep: 200 },
       trajectorySteps: 400, // >= 120 * 3
@@ -571,7 +597,10 @@ describe('Hook scripts end-to-end', () => {
       );
 
       const softRes = runHook(PRE_HOOK, { conversationId: 'c-soft', invocationNum: 0, modelName: 'Gemini Helium (XHigh)' }, env);
-      assert.deepEqual(softRes, {});
+      assert.equal(softRes.injectSteps[0].systemMessage.systemMessage, '');
+      assert.match(softRes.injectSteps[0].systemMessage.metadata.user_markdown, /60\.0%/);
+      assert.match(softRes.injectSteps[0].systemMessage.metadata.user_markdown, /收口不自动开空窗/);
+      assert.deepEqual(runHook(PRE_HOOK, { conversationId: 'c-soft', invocationNum: 0 }, env), {});
       assert.equal(readPendingState('c-soft', env).lastSeenModelName, 'Gemini Helium (XHigh)');
 
       const critRes1 = runHook(PRE_HOOK, { conversationId: 'c-crit', invocationNum: 0, cwd: '/tmp/repo' }, env);
@@ -623,22 +652,30 @@ describe('Hook scripts end-to-end', () => {
         {}
       );
 
-      // Auto mode continues cleanly
+      // Default v2.4.1 (autoStandbyOnSoftStop: false) skips soft stop on finished turn without wasting LLM turn
+      assert.deepEqual(
+        runHook(STOP_HOOK, { conversationId: 's-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true, cwd: '/tmp/ws' }, env),
+        {}
+      );
+      assert.equal(readPendingState('s-1', env).lastDeferredReason, 'soft_stop_standby_skipped');
+
+      // Opt-in autoStandbyOnSoftStop=true continues cleanly on soft stop
+      saveConfig({ autoStandbyOnSoftStop: true }, env);
       const autoRes = runHook(STOP_HOOK, { conversationId: 's-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true, cwd: '/tmp/ws' }, env);
       assert.equal(autoRes.decision, 'continue');
       assert.match(autoRes.reason, /<session-handoff-auto>/);
       assert.match(autoRes.reason, /"standby"/);
 
-      // Ask mode asks via ask_question
-      saveConfig({ handoffMode: 'ask' }, env);
+      // Ask mode asks via ask_question (works even when autoStandbyOnSoftStop is false)
+      saveConfig({ handoffMode: 'ask', autoStandbyOnSoftStop: false }, env);
       writePendingState('s-1', { pendingCount: 0 }, env);
       const askRes = runHook(STOP_HOOK, { conversationId: 's-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true }, env);
       assert.equal(askRes.decision, 'continue');
       assert.match(askRes.reason, /<session-handoff-alert>/);
       assert.match(askRes.reason, /ask_question/);
 
-      // Auto mode round cap: asks ONCE on soft threshold, then suppresses repeat via cooldown
-      saveConfig({ handoffMode: 'auto', maxAutoRelayRounds: 2 }, env);
+      // Auto mode round cap with opt-in soft stop: asks ONCE on soft threshold, then suppresses repeat via cooldown
+      saveConfig({ handoffMode: 'auto', autoStandbyOnSoftStop: true, maxAutoRelayRounds: 2 }, env);
       recordChainEntry('s-1', {
         sourceConversationId: 's-0',
         rootConversationId: 's-root',
@@ -775,6 +812,7 @@ describe('Hook scripts end-to-end', () => {
       // Deduped on next turn
       assert.deepEqual(runHook(PRE_HOOK, { conversationId: 'b-1', invocationNum: 0 }, env), {});
 
+      saveConfig({ autoStandbyOnSoftStop: true }, env);
       const trPath = join(dir, 'transcript.jsonl');
       writeFileSync(trPath, `${JSON.stringify({ role: 'assistant', content: '已完成方案调研，请问先做哪一个模块？' })}\n`);
       assert.equal(detectPendingUserDecisionFromTranscript(trPath).pending, true);
@@ -864,10 +902,11 @@ describe('MCP server end-to-end with mock ConversationService', () => {
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.4.0');
+        assert.equal(responses[0].result.serverInfo.version, '2.4.1');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
+        assert.equal(status.decision.softStopSkipped, true);
         assert.equal(status.metrics.mainStepCount, 30);
         assert.ok(Array.isArray(status.resolvedModelPreview));
 
@@ -880,10 +919,11 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.equal(created.rootConversationId, 'src-1');
         assert.equal(created.startMode, 'standby');
         assert.match(created.startModeNote, /待命模式/);
-        assert.match(created.startModeNote, /待办清单/);
+        assert.match(created.startModeNote, /待选选项/);
         assert.equal(created.resolvedModel, 'gemini-4-helium');
         assert.equal(created.modelFallbackUsed, true);
         assert.equal(created.sourceLocked, true);
+        assert.equal(created.sourceArchived, true);
         assert.equal(created.sourceTitleMarked, true);
         assert.equal(created.artifacts.length, 1);
         assert.deepEqual(created.annotationsInherited.sort(), ['conversationGroupId', 'pinned', 'starred']);
@@ -892,17 +932,18 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.ok(created.gitSnapshot.changedFiles.some((f) => f.includes('b.txt')));
         assert.ok(created.gitSnapshot.recentCommits.some((c) => c.includes('init')));
 
-        // Verify source conversation was marked [已交接] + handed-off on handoff (and later restored by reopen #13)
+        // Verify source conversation was archived AND marked [已交接] + handed-off on handoff (and later restored by reopen #13)
         const markCall = mockLs.calls.find(
           (c) =>
             c.method === 'UpdateConversation' &&
             c.body.conversationId === 'src-1' &&
-            c.body.annotations?.title === '[已交接] Original Task'
+            c.body.annotations?.title === '[已交接] Original Task' &&
+            c.body.annotations?.archived === true
         );
-        assert.ok(markCall, 'expected UpdateConversation marking source title with [已交接]');
+        assert.ok(markCall, 'expected UpdateConversation archiving and marking source title with [已交接]');
         assert.ok(markCall.body.annotations.tags.includes('handed-off'));
 
-        // Verify Phase 2 prompt has standby card wording, R1 anchored section, artifact list & no orphan archive files
+        // Verify Phase 2 prompt has slim standby card wording, R1 anchored section, artifact list & no orphan archive files
         const createCall = mockLs.calls.find(
           (c) =>
             c.method === 'CreateConversation' &&
@@ -911,7 +952,8 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         );
         assert.ok(createCall, 'expected fallback CreateConversation call for Phase 2');
         assert.match(createCall.body.prompt[0].text, /不要调用任何工具/);
-        assert.match(createCall.body.prompt[0].text, /交接接收卡片/);
+        assert.match(createCall.body.prompt[0].text, /极简首屏卡片/);
+        assert.match(createCall.body.prompt[0].text, /严禁在回复中复读/);
         assert.match(createCall.body.prompt[0].text, /链级锚定目标/);
         assert.match(createCall.body.prompt[0].text, /audit_report\.md/);
         assert.ok(createCall.body.tags.includes('handoff'));
@@ -958,11 +1000,16 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.equal(grouped.chains[0].totalRounds, 2);
         assert.equal(grouped.chains[0].rootConversationId, 'src-1');
 
-        // Reopen restored title/tag & added grace snooze
+        // Reopen restored title/tag/archived, compacted config output, & added grace snooze
         const reopened = JSON.parse(responses[12].result.content[0].text);
-        assert.equal(reopened.config.handedOff['src-1'], undefined);
-        assert.ok(reopened.config.snoozed['src-1']?.untilLlmStep > 30);
+        assert.equal(reopened.config.handedOff, undefined, 'handoff_configure must return compacted config');
+        assert.equal(reopened.config.snoozed, undefined, 'handoff_configure must return compacted config');
+        assert.equal(reopened.config.handedOffCount, 1);
+        assert.equal(reopened.reopenedConversationId, 'src-1');
+        assert.ok(reopened.snoozedEntry?.untilLlmStep > 30);
+        assert.equal(loadConfig(env).handedOff['src-1'], undefined);
         assert.equal(mockLs.convs.get('src-1').annotations.title, 'Original Task');
+        assert.equal(mockLs.convs.get('src-1').annotations.archived, false);
         assert.ok(!mockLs.convs.get('src-1').annotations.tags.includes('handed-off'));
       });
     } finally {
@@ -1483,6 +1530,7 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
         [{ id: 'def-1', stepCount: 30, updatedAtMs: now, meta: { rawStepCount: 60 } }],
         [{ cascadeId: 'def-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } }]
       );
+      saveConfig({ autoStandbyOnSoftStop: true }, env);
       const decFile = join(dir, 'dec-0.jsonl');
       assert.deepEqual(runHook(STOP_HOOK, { conversationId: 'def-1', terminationReason: 'NO_TOOL_CALL', fullyIdle: true, transcriptPath: decFile }, env), {});
       assert.equal(readPendingState('def-1', env).deferredCount, 1);
@@ -1816,6 +1864,7 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
         assert.match(standbyCall.body.prompt[0].text, /上轮收尾待选选项与提示原文兜底/);
         assert.match(standbyCall.body.prompt[0].text, /方案 D/);
         assert.match(standbyCall.body.prompt[0].text, /严禁删减或合并选项/);
+        assert.match(standbyCall.body.prompt[0].text, /严禁在回复中复读/);
         assert.ok(!standbyCall.body.prompt[0].text.includes('2–4 条短项'));
         assert.ok(!standbyCall.body.prompt[0].text.includes('sk-9999999999'));
 
@@ -1825,4 +1874,125 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
       await mockLs.close();
     }
   });
+
+  it('v2.4.1 fixes constraint markdown/version corruption & semantic dedup, prevents status-bullet false positives, and inlines ask-critical tool contract + bg guard', () =>
+    withTempEnv(({ dir, dbPath, env }) => {
+      // 1. cleanConstraintText preserves **bold**, version 1.76, repairs legacy broken bold, and avoids mid-token slicing
+      assert.equal(
+        cleanConstraintText('- **共享根保护**：严禁修改 `/Users/alice/repo` 的 `main` 分支。'),
+        '**共享根保护**：严禁修改 `/Users/alice/repo` 的 `main` 分支。'
+      );
+      assert.equal(
+        cleanConstraintText('- 1.76 规范：NPC 零洋名；双倍经验丹用帧 `5406`。'),
+        '1.76 规范：NPC 零洋名；双倍经验丹用帧 `5406`。'
+      );
+      assert.equal(
+        cleanConstraintText('*共享根保护**：严禁修改主仓 `main`。'),
+        '**共享根保护**：严禁修改主仓 `main`。'
+      );
+      const longCmd = cleanConstraintText(
+        '- **macOS 编译提示**：`export DOTNET_ROOT="$HOME/.dotnet"`；`Client.csproj` 传 `-p:EnableWindowsTargeting=true`；' +
+          '额外非常长的构建参数说明 '.repeat(20) +
+          '结尾标记。'
+      );
+      assert.equal((longCmd.match(/`/g) || []).length % 2, 0, 'cleanConstraintText must balance backticks');
+      assert.equal((longCmd.match(/\*\*/g) || []).length % 2, 0, 'cleanConstraintText must balance bold');
+
+      // 2. mergePinnedConstraints deduplicates topic-equivalent & legacy-mangled entries (newest wins!)
+      const merged = mergePinnedConstraints(
+        [
+          '- **共享根保护**：严禁修改 `/Users/alice/repo` 的 `main`，只用最新 `mir-crystal-test`。',
+          '- **1.76 规范红线**：NPC 零洋名；双倍经验丹用帧 `5406`（严禁 `3734`）。',
+        ],
+        [
+          '*共享根保护**：严禁修改 `/Users/alice/repo` 的 `main`，一切在旧 worktree `guild-stronghold-p4-3` 完成。',
+          '共享根保护: 严禁修改 /Users/alice/repo 的 main，一切在旧 worktree guild-stronghold-p4-4 完成。',
+          '76 规范：NPC 零洋名；双倍经验丹用帧 `5406`。',
+          '**双倍经验丹口径（锁定）**：可交易、不挂 `ExpireInfo`。',
+          '双倍经验丹口径（P4-4 锁定）**: 可交易、不挂 `ExpireInfo`。',
+        ]
+      );
+      assert.equal(merged.length, 3, `expected 3 deduplicated constraints, got: ${JSON.stringify(merged)}`);
+      assert.match(merged[0], /mir-crystal-test/);
+      assert.ok(!merged.some((c) => c.includes('guild-stronghold-p4-3')));
+      assert.ok(!merged.some((c) => c.startsWith('76 规范')));
+      assert.equal(merged.filter((c) => c.includes('双倍经验丹口径')).length, 1);
+
+      // 3. extractLastAssistantOptionsTailFromTranscript ignores plain bold-bullet status reports, keeps real bold options
+      const statusTr = join(dir, 'status-bullets.jsonl');
+      writeFileSync(
+        statusTr,
+        `${JSON.stringify({
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          content: [
+            '已完成 v2.4.0 发布与读回验证：',
+            '- **真实 transcript 干跑读回**：42cea143 切出 201 字。',
+            '- **Mac 工作站运行态**：handoff-mcp.mjs PID 972，lsError: null。',
+            '- **MacBook M1 运行态**：handoff-mcp.mjs PID 34605，已保留自定义配置。',
+            '- **云端记忆**：id=8680 已更新至 v2.4.0。',
+            '（注：双端已实时热生效，无需重启客户端。）',
+          ].join('\n'),
+        })}\n`,
+        'utf8'
+      );
+      assert.equal(extractLastAssistantOptionsTailFromTranscript(statusTr), '');
+
+      const boldOptTr = join(dir, 'bold-options.jsonl');
+      writeFileSync(
+        boldOptTr,
+        `${JSON.stringify({
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          content: [
+            '排查已完成，以下两种路径均可落地：',
+            '- **方案 A（推荐）**：直接合并至 dev 并触发测试服部署。',
+            '- **方案 B**：仅保留本地分支等待下次发布窗口。',
+          ].join('\n'),
+        })}\n`,
+        'utf8'
+      );
+      const boldOpts = extractLastAssistantOptionsTailFromTranscript(boldOptTr);
+      assert.match(boldOpts, /方案 A（推荐）/);
+      assert.match(boldOpts, /方案 B/);
+
+      // 4. PreInvocation critical (both auto_critical & ask) includes bg task guard and self-contained call_mcp_tool
+      const now = Date.now();
+      createSampleLedger(
+        dbPath,
+        [
+          { id: 'crit-auto', stepCount: 40, updatedAtMs: now, meta: { rawStepCount: 90 } },
+          { id: 'crit-ask', stepCount: 40, updatedAtMs: now, meta: { rawStepCount: 90 } },
+        ],
+        [
+          { cascadeId: 'crit-auto', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 415000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+          { cascadeId: 'crit-ask', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 415000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+        ]
+      );
+      const autoCrit = runHook(PRE_HOOK, { conversationId: 'crit-auto', invocationNum: 0, cwd: '/tmp/ws' }, env);
+      const autoMsg = autoCrit.injectSteps[0].systemMessage.systemMessage;
+      assert.match(autoMsg, /后台任务护栏/);
+      assert.match(autoMsg, /manage_task\(kill\)/);
+      assert.match(autoMsg, /ServerName="session-handoff_handoff"/);
+
+      saveConfig({ handoffMode: 'ask' }, env);
+      const askCrit = runHook(PRE_HOOK, { conversationId: 'crit-ask', invocationNum: 0, cwd: '/tmp/ws' }, env);
+      const askMsg = askCrit.injectSteps[0].systemMessage.systemMessage;
+      assert.match(askMsg, /后台任务护栏/);
+      assert.match(askMsg, /无需读取 SKILL\.md/);
+      assert.match(askMsg, /ToolName="create_handoff_conversation"/);
+      assert.match(askMsg, /ToolName="handoff_configure"/);
+
+      // 5. Critical Stop (83%) still auto-triggers even with default autoStandbyOnSoftStop=false
+      saveConfig({ handoffMode: 'auto', autoStandbyOnSoftStop: false }, env);
+      writePendingState('crit-auto', { pendingCount: 0, criticalTiersFired: [] }, env);
+      const stopCritRes = runHook(
+        STOP_HOOK,
+        { conversationId: 'crit-auto', terminationReason: 'NO_TOOL_CALL', fullyIdle: true, cwd: '/tmp/ws' },
+        env
+      );
+      assert.equal(stopCritRes.decision, 'continue');
+      assert.match(stopCritRes.reason, /<session-handoff-auto>/);
+      assert.match(stopCritRes.reason, /"triggerReason":"auto_critical"/);
+    }));
 });

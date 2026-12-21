@@ -4,31 +4,34 @@ description: >-
   当长会话触发上下文占用或主会话步数阈值（Stop 收口自动接力或 PreInvocation 跨越危险线），或用户要求“整理当前工作交接并开新对话 / handoff / 阶段接力”时使用。默认 auto 模式下在任务收尾空闲时自动归档、继承模型与分组并开启同项目新对话；ask 模式下通过单独 ask_question 取得确认。
 ---
 
-# Session Handoff v2.4（双极速闸门、高保真选项无损交接、LS 自愈与跨设备同步 SOP）
+# Session Handoff v2.4.1（双极速闸门、极简保选项待命卡片、软阈值免空窗、语义去重红线与自动归档原窗 SOP）
 
 ## 1. 核心原则
 
 - **默认模式 `handoffMode: "auto"`（可全局或按 `projectOverrides` 切 `"ask"` / `"off"`）**：
-  - 软阈值（主会话上下文 `≥ 55%` 或主会话 `≥ 120` 步，排除子代理，`minRelayIntervalSteps: 3`）仅在 `Stop` Hook（正常结束且 `fullyIdle === true`）触发，任务途中零打扰。
+  - **软阈值免开空窗（v2.4.1 默认 `autoStandbyOnSoftStop: false`）**：任务正常收口且空闲（`Stop` Hook、`NO_TOOL_CALL`、`fullyIdle === true`）且上下文处于软阈值区间（`55%..79%`、未跨 `80%` 危险线）时，**零 token 静默跳过自动新开空转 `standby` 窗**，让用户在原窗安心收工或继续追问；如需恢复软阈值自动开 `standby` 窗可设 `autoStandbyOnSoftStop: true`；跨 `80%` 危险线、显式 `ask` 模式或用户手动喊交接时正常触发。
   - **零 token 延后**：`Stop` 会先扫描真实 `transcript.jsonl` 末尾 `64 KB`（覆盖末尾 5 行中文多行待拍板短语、近 3 行非代码问号与 `RequestFeedback`），命中则直接延后并累计 `deferredCount`。
-  - **危险阶梯线 `[80, 88, 93]%` + 轮内节拍**：`PreInvocation` 经 `scripts/handoff-preinv-fast.sh` 在首步与轮内每 5 次调用检查危险阶梯线（跳过 80% 无关轮内冷启动），跨越新档位时注入**自包含** `<session-handoff-critical>` 并累计 `midTurnCritCount`。
-  - **连续自动轮数与人工介入归零**：`maxAutoRelayRounds`（默认 `12`，范围 `1..50`）仅统计连续自动触发（`auto_soft`/`auto_critical`）的 `continue` 轮次；`standby` 收口及 `manual`/`ask` 人工介入确认均归零；撞上限时在软阈值（55%）发起 1 次 `ask_question`（受冷却保护不刷屏），不再沉默拖爆上下文。`PreInvocation` 严格仅在 `thresholdReached === true` 且达轮数上限时才显示保护上限徽章，绝不在新窗 0 步误报 `min_relay_interval_not_met`。
+  - **危险阶梯线 `[80, 88, 93]%` + 后台任务护栏 + 轮内节拍**：`PreInvocation` 经 `scripts/handoff-preinv-fast.sh` 在首步与轮内每 5 次调用检查危险阶梯线（跳过 80% 无关轮内冷启动），无论 `auto_critical` 还是 `ask` 分支均注入**自包含** `call_mcp_tool` 完整参数（无需再读 `SKILL.md` 或 schema）。**后台任务护栏**：若仍有运行中的后台命令或子代理，未达高危档（`<88%`）时先等回调收齐结果再交接；若已 `≥88%` 须立即逃生，先 `manage_task(kill)` 终止会与新窗同目录冲突的构建/测试任务再交接。
+  - **连续自动轮数与人工介入归零**：`maxAutoRelayRounds`（默认 `12`，范围 `1..50`）仅统计连续自动触发（`auto_soft`/`auto_critical`）的 `continue` 轮次；`standby` 收口及 `manual`/`ask` 人工介入确认均归零；`PreInvocation` 严格仅在 `thresholdReached === true` 且达轮数上限时才显示保护上限徽章，绝不在新窗 0 步误报 `min_relay_interval_not_met`。
   - **`"ask"` 模式**：仅在无待办业务问题时单独发起 1 次只含交接问题的 `ask_question`；未经确认严禁调用 `create_handoff_conversation`。
-- **原对话硬锁与防回锁解锁**：`create_handoff_conversation` 成功后立即启用 `PreToolUse` 硬锁（仅放行纯只读工具与「仅含 `reopenConversationId`」的解锁调用，不含 `prune_handoffs`），并给原对话标题加 `[已交接] ` 前缀与 `handed-off` 标签；用户要求「在原对话继续 / 解锁」时调用 `handoff_configure({ reopenConversationId })`，服务端会自动恢复标题/标签并附带短暂静默缓冲防同轮回锁。
-- **防目标泛化与高保真无损交接（v2.4 强化）**：
+- **原对话硬锁、自动归档与防回锁解锁**：`create_handoff_conversation` 成功后立即启用 `PreToolUse` 硬锁（仅放行纯只读工具与「仅含 `reopenConversationId`」的解锁调用，不含 `prune_handoffs`），默认 `autoArchiveSource: true`（自动归档原窗减少侧栏堆积）并保留 `[已交接] ` 前缀与 `handed-off` 标签；用户要求「在原对话继续 / 解锁」时调用 `handoff_configure({ reopenConversationId })`，服务端会自动取消归档、恢复标题/标签并附带短暂静默缓冲防同轮回锁。
+- **防目标泛化、语义去重红线与高保真无损选项（v2.4.1 强化）**：
   - **1 MB 客观目标锚点 + `@[Quote]` 清洗**：`Stop` 与 `create_handoff_conversation` 预筛扫描真实 `transcript.jsonl` 尾部 `1 MB`，提取首条非交接用户原话（`originRequest`）与近期 4 条修正指令（`recentUserDirectives`，单条 260 字，自动解析引用文本并过滤裸 `@[Quote]`），脱敏后附入锚定区。
-  - **尾部选项原文兜底（仅 `standby`）**：仅当 `startMode: "standby"` 时自动提取来源最后一条实质回复的尾部选项/建议/提示段（≤ 800 字，尾保真脱敏）附入归档与新窗 prompt，防止模型复述时遗漏待选选项；`continue` 模式不附加旧回复以免毒化执行。
+  - **精准尾部选项兜底（仅 `standby`）**：仅当 `startMode: "standby"` 时自动提取来源最后一条实质回复的尾部选项/建议/提示段（≤ 800 字，尾保真脱敏）附入归档与新窗 prompt；仅匹配明确选项标题、编号选项、决策问句或显式选项语义粗体项（不再误抓普通状态/运行态汇报）；`continue` 模式不附加旧回复以免毒化执行。
   - **优雅截断 `rootGoal` + `resetChain`**：`extractRootGoalFromSummary` 跳过 `当前阶段 / 状态 / 进度` 易变行，统一 `480` 字符句界收口并修补未闭合 `` ` `` / `**`；若在已有 `standby` 窗口开启全新无关任务，传 `resetChain: true` 重置链级目标与轮数。
-  - **新约束优先沉淀**：`pinnedConstraints` 上限扩容至 **16 条**，按「显式传参 > 本轮第 5 节高信号红线 > 链上既有约束」合并去重，防止新红线被历史条目挤掉。
+  - **新约束优先 + 语义去重**：`pinnedConstraints` 上限 **16 条**，列表前缀清洗保护 `**加粗**` 与 `1.76` 等版本号，统一按句界截断；按「显式传参 > 本轮第 5 节 > 链上既有」顺序合并，并按规范文本、同主题标题（新覆旧）与前缀重合去重，杜绝重复堆叠与过期 worktree 僵尸约束。
   - **分级质量闸门**：`manual` / `ask` / `auto_soft` 首轮拒绝明显空洞总结（`< 220` 字、缺核心节 `1/2/4/6` 或无具体锚点）1 次；重试或 `auto_critical`（80%+）降级放行不阻塞逃生。
-- **区分 `startMode`（兼顾待命清晰度）**：
-  - `startMode: "standby"`：本轮任务**已阶段收口**、无自动续跑项时必传——新窗仍不调工具不改文件，但会输出信息完整的「**交接接收卡片**」（完整保留关键 commit/Issue/mem ID、按实际数量列出全部待选选项含编号/差异/参数/推荐标识、全部重要未覆盖边界与硬红线）后等待拍板。
+- **区分 `startMode`（极简待命首屏）**：
+  - `startMode: "standby"`：本轮任务**已阶段收口**、无自动续跑项时必传——新窗不调工具不改文件，仅输出 **6–10 行极简首屏卡片**（1–2 句现状收口 + 原样完整保留的全部待选选项/差异/推荐，无选项则 1 句说明可直接收工 + 1 行归档链接）；历史成果明细、运行态与硬红线仅留上下文内化，严禁复读给用户。
   - `startMode: "continue"`：仍有**未完任务 / 无人值守计划**需要新窗立即接续时传。
 - **按项目覆写、并行副作用与跨设备同步**：
   - `projectOverrides` 按 `projectId` > 最长 `cwd` 前缀 > 目录名匹配（零 HTTP 复用 SQLite `workspaceUri`）；
-  - 本地锁盘后并行执行元数据继承、原窗标记与可选 `cloudSync`（默认关闭，`tokenFile` `0600`，严格隔离 `personal`/`work` 域并跳过 Antigravity 内部 `scratch` 目录）。
+  - 本地锁盘后并行执行元数据继承、原窗标记/归档与可选 `cloudSync`（默认关闭，`tokenFile` `0600`，严格隔离 `personal`/`work` 域并跳过 Antigravity 内部 `scratch` 目录）。
 
 ## 2. 执行流程
+
+> **单轮直调速查（无需再读 MCP schema 文件）**：
+> `call_mcp_tool(ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(勿带接力前缀)","summaryMarkdown":"<6段摘要>","sourceConversationId":"<当前会话ID>","startMode":"standby|continue","triggerReason":"manual|ask|auto_soft|auto_critical","cwd":"<可选工作区路径>","artifactDirectoryPath":"<可选产物目录>","resetChain":false})`
 
 1. （可选）调用 `handoff_status` 核实主会话指标、`effectiveConfig`、当前 `relayRound`、`rootGoal`、`originRequestPreview`、`decision` 与 `lastSeenModelName`。
 2. 按 **6 段式高密度模板** 提炼上下文（按实际信息量编写，一般 800–2,500 字；简单任务不注水，复杂任务严禁为压缩字数删减待选选项、方案差异、关键参数或 commit/Issue/mem ID）：
