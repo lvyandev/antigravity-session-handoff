@@ -1,8 +1,8 @@
 {
   "name": "session-handoff",
   "displayName": "Session Handoff",
-  "version": "2.3.0",
-  "description": "直读 usage-monitor 主会话 SQLite 账本（去子代理污染），极速 PreInvocation 轮内危险线快滤与自包含单轮交接契约、消除 min_relay_interval_not_met 误报、standby 重置连续轮数与 resetChain、1MB+ 引用锚点、5 行中文待决策零 token 延后、内部 scratch 排除及并行外部副作用。",
+  "version": "2.3.1",
+  "description": "直读 usage-monitor 主会话 SQLite 账本（去子代理污染），极速 PreInvocation 轮内危险线快滤与自包含单轮交接契约、消除 min_relay_interval_not_met 误报、standby 重置连续轮数与 resetChain、LS ppid 优先发现与 daemon 回退自愈、handoff_status 瘦身及脱敏诊断、1MB+ 引用锚点、5 行中文待决策零 token 延后及内部 scratch 排除。",
   "author": {
     "name": "lvyandev",
     "url": "https://github.com/lvyandev"

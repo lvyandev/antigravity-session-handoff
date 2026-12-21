@@ -119,3 +119,7 @@ cd antigravity-session-handoff
 ## License
 
 [MIT](./LICENSE)
+
+## Changelog (v2.3.1)
+
+- **v2.3.1**：`discoverLsEndpoints` 优先匹配 `pid === process.ppid` 的 `daemon/*.json` 宿主 `language_server`（免疫重启跨代 `ANTIGRAVITY_*` env 残留），网络错误/`401`/`403` 自动回退其他存活 `daemon/*.json` 并透出脱敏诊断（零 token）；`envStale` 时忽略残留 `ANTIGRAVITY_CONVERSATION_ID`；`handoff_status` 将双份历史表瘦身为 `handedOffCount`/`snoozedCount` 并暴露 `lsEndpoint`。

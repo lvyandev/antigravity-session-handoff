@@ -15,6 +15,7 @@ import {
   callConversationService,
   collectArtifactFiles,
   collectGitSnapshot,
+  discoverLsEndpoints,
   evaluateHandoffDecision,
   evaluateSummaryQuality,
   extractActiveWorktreeDirs,
@@ -50,6 +51,59 @@ export { formatRelayTitle, stripRelayPrefix };
 
 const STOP_DIRECTIVE =
   'HANDOFF_COMPLETE：原对话已锁定。立即停止本轮——不得再调用任何工具、不得继续执行原任务（不改文件/不提交/不跑命令/不再次交接）；仅用 1-2 句向用户给出新会话链接后结束回复。';
+
+function normalizeLsHost(addr) {
+  return String(addr || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '')
+    .replace(/^localhost(?=:|$)/i, '127.0.0.1');
+}
+
+function inspectLsEndpoint(env = process.env) {
+  const endpoints = discoverLsEndpoints(env);
+  const primary = endpoints[0] || null;
+  const envAddr = String(env?.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const envCsrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  const envStale = Boolean(
+    primary &&
+      envAddr &&
+      (normalizeLsHost(envAddr) !== normalizeLsHost(primary.address) ||
+        (envCsrf && envCsrf !== primary.csrfToken))
+  );
+  return {
+    meta: primary
+      ? {
+          address: primary.address,
+          source: primary.source === 'env' ? 'env' : `daemon:${primary.source.split(/[\\/]/).pop()}`,
+          matchedParentPid: Boolean(primary.matchedParentPid),
+          envStale,
+          fallbackCount: Math.max(0, endpoints.length - 1),
+        }
+      : null,
+    envStale,
+  };
+}
+
+function resolveFallbackEnvConversationId(env = process.env) {
+  const { envStale } = inspectLsEndpoint(env);
+  if (envStale) return '';
+  return String(env?.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+}
+
+function compactConfigForStatus(cfg) {
+  if (!cfg || typeof cfg !== 'object') return cfg;
+  const handedOffCount =
+    cfg.handedOff && typeof cfg.handedOff === 'object' ? Object.keys(cfg.handedOff).length : 0;
+  const snoozedCount =
+    cfg.snoozed && typeof cfg.snoozed === 'object' ? Object.keys(cfg.snoozed).length : 0;
+  const { handedOff: _h, snoozed: _s, ...rest } = cfg;
+  return {
+    ...rest,
+    handedOffCount,
+    snoozedCount,
+  };
+}
 
 const MIN_SUMMARY_CHARS = 120;
 const EXPECTED_SECTION_PATTERNS = [
@@ -1019,9 +1073,10 @@ async function handleToolCall(name, rawArgs) {
 
   if (name === 'handoff_status') {
     const config = loadConfig();
+    const lsInfo = inspectLsEndpoint();
     const metricsAny = await getConversationMetrics('');
     const convId = String(
-      args.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || metricsAny.cascadeId || ''
+      args.conversationId || resolveFallbackEnvConversationId() || metricsAny.cascadeId || ''
     ).trim();
     const metrics = await getConversationMetrics(convId);
 
@@ -1076,8 +1131,8 @@ async function handleToolCall(name, rawArgs) {
 
     return {
       conversationId: convId || null,
-      config,
-      effectiveConfig: effCfg,
+      config: compactConfigForStatus(config),
+      effectiveConfig: compactConfigForStatus(effCfg),
       matchedProjectOverrideKey: effResolved.matchedKey,
       matchedProjectOverrideBy: effResolved.matchedBy,
       cloudSyncEnabled: effResolved.cloudSyncEnabled,
@@ -1111,6 +1166,7 @@ async function handleToolCall(name, rawArgs) {
       handedOff: handedOffInfo,
       pendingReminderCount: Number(pending?.pendingCount || 0),
       conversation,
+      lsEndpoint: lsInfo.meta,
       lsError,
     };
   }
@@ -1295,7 +1351,7 @@ async function handleToolCall(name, rawArgs) {
 
     const config = loadConfig();
     const sourceConversationId = String(
-      args.sourceConversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || ''
+      args.sourceConversationId || resolveFallbackEnvConversationId() || ''
     ).trim();
 
     // 幂等：同一来源会话已交接过则直接返回既有新会话

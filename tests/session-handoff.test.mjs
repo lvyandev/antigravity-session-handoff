@@ -18,10 +18,12 @@ import { fileURLToPath } from 'node:url';
 
 import {
   acquireHandoffLock,
+  callConversationService,
   collectArtifactFiles,
   collectGitSnapshot,
   DEFAULT_CONFIG,
   detectPendingUserDecisionFromTranscript,
+  discoverLsEndpoints,
   evaluateHandoffDecision,
   evaluateSummaryQuality,
   extractActiveWorktreeDirs,
@@ -861,7 +863,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.3.0');
+        assert.equal(responses[0].result.serverInfo.version, '2.3.1');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
@@ -1508,5 +1510,160 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
       homeDir: '/Users/alice',
     });
     assert.equal(workTgt.projectId, 'work/shared');
+  });
+
+  it('prefers parent-pid daemon endpoint and falls back on stale env / 401 with redacted errors', async () => {
+    await withTempEnv(async ({ dir, geminiDir, env }) => {
+      const daemonDir = join(geminiDir, 'antigravity', 'daemon');
+      mkdirSync(daemonDir, { recursive: true });
+      const goodToken = 'tok-good-secret-123456';
+      const staleToken = 'tok-stale-secret-999999';
+
+      const goodSrv = await new Promise((resolve) => {
+        const s = createServer((req, res) => {
+          const got = req.headers['x-antigravity-csrf-token'];
+          if (got !== goodToken) {
+            res.writeHead(401, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ message: 'invalid csrf token' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: 'conv-ok', state: { runState: 'RUN_STATE_IDLE' } }));
+        });
+        s.listen(0, '127.0.0.1', () => resolve({ server: s, port: s.address().port }));
+      });
+      const badAuthSrv = await new Promise((resolve) => {
+        const s = createServer((_req, res) => {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'stale csrf' }));
+        });
+        s.listen(0, '127.0.0.1', () => resolve({ server: s, port: s.address().port }));
+      });
+      // Grab an unused closed port
+      const deadPort = await new Promise((resolve) => {
+        const s = createServer();
+        s.listen(0, '127.0.0.1', () => {
+          const port = s.address().port;
+          s.close(() => resolve(port));
+        });
+      });
+
+      try {
+        writeFileSync(
+          join(daemonDir, `hub_${goodSrv.port}.json`),
+          JSON.stringify({ pid: process.pid, httpPort: goodSrv.port, csrfToken: goodToken }),
+          'utf8'
+        );
+
+        // 1. Parent-pid match beats stale env directly
+        const staleEnv = {
+          ...env,
+          HOME: dir,
+          ANTIGRAVITY_LS_ADDRESS: `localhost:${deadPort}`,
+          ANTIGRAVITY_CSRF_TOKEN: staleToken,
+        };
+        const eps = discoverLsEndpoints(staleEnv, dir, { ppid: process.pid });
+        assert.equal(eps[0].address, `127.0.0.1:${goodSrv.port}`);
+        assert.equal(eps[0].matchedParentPid, true);
+        const directRes = await callConversationService(
+          'GetConversation',
+          { conversationId: 'conv-ok' },
+          { env: staleEnv, homeDir: dir, ppid: process.pid }
+        );
+        assert.equal(directRes.id, 'conv-ok');
+
+        // 2. Dead env port falls back to daemon even when ppid doesn't match
+        const fbDead = await callConversationService(
+          'GetConversation',
+          { conversationId: 'conv-ok' },
+          { env: staleEnv, homeDir: dir, ppid: 999999 }
+        );
+        assert.equal(fbDead.id, 'conv-ok');
+
+        // 3. Stale 401 env endpoint falls back to daemon
+        const badAuthEnv = {
+          ...env,
+          HOME: dir,
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${badAuthSrv.port}`,
+          ANTIGRAVITY_CSRF_TOKEN: staleToken,
+        };
+        const fbAuth = await callConversationService(
+          'GetConversation',
+          { conversationId: 'conv-ok' },
+          { env: badAuthEnv, homeDir: dir, ppid: 999999 }
+        );
+        assert.equal(fbAuth.id, 'conv-ok');
+
+        // 4. All endpoints dead => rich redacted error with address, source & cause (no token)
+        const emptyHome = join(dir, 'empty-home');
+        mkdirSync(emptyHome, { recursive: true });
+        await assert.rejects(
+          () =>
+            callConversationService(
+              'GetConversation',
+              { conversationId: 'conv-ok' },
+              {
+                env: {
+                  ...env,
+                  HOME: emptyHome,
+                  ANTIGRAVITY_GEMINI_DIR: join(emptyHome, '.gemini'),
+                  ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${deadPort}`,
+                  ANTIGRAVITY_CSRF_TOKEN: staleToken,
+                },
+                homeDir: emptyHome,
+                ppid: 999999,
+              }
+            ),
+          (err) => {
+            assert.match(err.message, /GetConversation/);
+            assert.match(err.message, new RegExp(`127\\.0\\.0\\.1:${deadPort}`));
+            assert.match(err.message, /\[env\]/);
+            assert.match(err.message, /ECONNREFUSED/);
+            assert.ok(!err.message.includes(staleToken));
+            return true;
+          }
+        );
+
+        // 5. handoff_status compacts handedOff/snoozed into counts and surfaces envStale without leaking env conversationId
+        const manyHandedOff = {};
+        for (let i = 0; i < 5; i += 1) {
+          manyHandedOff[`old-${i}`] = { newConversationId: `new-${i}`, at: new Date().toISOString() };
+        }
+        saveConfig({ handedOff: manyHandedOff, snoozed: { s1: { muted: true, untilStep: 0 } } }, env);
+        const mcpEnv = {
+          ...env,
+          HOME: dir,
+          ANTIGRAVITY_LS_ADDRESS: `localhost:${deadPort}`,
+          ANTIGRAVITY_CSRF_TOKEN: staleToken,
+          ANTIGRAVITY_CONVERSATION_ID: 'polluted-old-conv',
+        };
+        // Write daemon file pointing to goodSrv with pid = current process so fallback works cleanly in child MCP process
+        writeFileSync(
+          join(daemonDir, `hub_${goodSrv.port}.json`),
+          JSON.stringify({ pid: process.pid, httpPort: goodSrv.port, csrfToken: goodToken }),
+          'utf8'
+        );
+        const responses = await callMcpBatch(
+          [
+            { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+            { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'handoff_status', arguments: {} } },
+          ],
+          mcpEnv
+        );
+        const st = JSON.parse(responses[1].result.content[0].text);
+        assert.equal(st.config.handedOff, undefined);
+        assert.equal(st.effectiveConfig.handedOff, undefined);
+        assert.equal(st.config.snoozed, undefined);
+        assert.equal(st.config.handedOffCount, 5);
+        assert.equal(st.config.snoozedCount, 1);
+        assert.equal(st.lsEndpoint.address, `127.0.0.1:${goodSrv.port}`);
+        assert.equal(st.lsEndpoint.envStale, true);
+        assert.equal(st.lsEndpoint.matchedParentPid, true);
+        assert.notEqual(st.conversationId, 'polluted-old-conv');
+      } finally {
+        await new Promise((resolve) => goodSrv.server.close(resolve));
+        await new Promise((resolve) => badAuthSrv.server.close(resolve));
+      }
+    });
   });
 });
