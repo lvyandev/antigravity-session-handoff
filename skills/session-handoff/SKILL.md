@@ -4,7 +4,7 @@ description: >-
   当长会话触发上下文占用或主会话步数阈值（Stop 收口自动接力或 PreInvocation 跨越危险线），或用户要求“整理当前工作交接并开新对话 / handoff / 阶段接力”时使用。默认 auto 模式下在任务收尾空闲时自动归档、继承模型与分组并开启同项目新对话；ask 模式下通过单独 ask_question 取得确认。
 ---
 
-# Session Handoff v2.4.1（双极速闸门、极简保选项待命卡片、软阈值免空窗、语义去重红线与自动归档原窗 SOP）
+# Session Handoff v2.4.2（Orchestrator 编排器继承、防掉出项目强校验、极简待命卡片、软阈值免空窗与自动归档原窗 SOP）
 
 ## 1. 核心原则
 
@@ -31,7 +31,7 @@ description: >-
 ## 2. 执行流程
 
 > **单轮直调速查（无需再读 MCP schema 文件）**：
-> `call_mcp_tool(ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(勿带接力前缀)","summaryMarkdown":"<6段摘要>","sourceConversationId":"<当前会话ID>","startMode":"standby|continue","triggerReason":"manual|ask|auto_soft|auto_critical","cwd":"<可选工作区路径>","artifactDirectoryPath":"<可选产物目录>","resetChain":false})`
+> `call_mcp_tool(ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(勿带接力前缀)","sourceConversationId":"<必填当前会话UUID>","startMode":"standby|continue","triggerReason":"manual|ask|auto_soft|auto_critical","cwd":"<可选工作区路径>","artifactDirectoryPath":"<可选产物目录>","resetChain":false,"summaryMarkdown":"<6段摘要>"})`
 
 1. （可选）调用 `handoff_status` 核实主会话指标、`effectiveConfig`、当前 `relayRound`、`rootGoal`、`originRequestPreview`、`decision` 与 `lastSeenModelName`。
 2. 按 **6 段式高密度模板** 提炼上下文（按实际信息量编写，一般 800–2,500 字；简单任务不注水，复杂任务严禁为压缩字数删减待选选项、方案差异、关键参数或 commit/Issue/mem ID）：

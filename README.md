@@ -4,7 +4,7 @@ Antigravity 2.0 阶段交接与自动接力插件（`PreInvocation` + `Stop` + �
 
 长会话达到阈值时，在任务收尾空闲后自动（或按需弹窗确认）将上下文按 6 段式结构归档到本地 Markdown，透传链级锚定目标与 Artifact 清单，并在同一项目下开启继承模型、分组与标签的新对话，同时对原对话施加硬锁与 `[已交接] ` 侧栏标记。
 
-## v2.3 核心能力
+## v2.4.2 核心能力
 
 - **默认自动接力（`handoffMode: "auto"`，可切 `"ask"` / `"off"`）+ 自包含单轮契约**：
   - `Stop` Hook 仅在 `NO_TOOL_CALL`、`fullyIdle === true` 且 `!continuationActive` 时触发；先扫描 `transcript.jsonl` 末尾 `64 KB`（覆盖末尾 5 行中文多行待拍板短语、近 3 行非代码问号与 `RequestFeedback`），命中则**零 token 延后**并累计 `deferredCount`；
@@ -101,11 +101,12 @@ cd antigravity-session-handoff
 | `costUsdThreshold` | `15` | 主会话估算费用阈值（USD） |
 | `costTriggerEnabled` | `false` | 是否允许费用阈值触发交接 |
 | `criticalContextTiers` | `[80, 88, 93]` | 阶梯危险线（每跨新档打破冷却） |
-| `maxAutoRelayRounds` | `5` | 连续无人值守 `continue` 自动接力轮数上限（`standby` 归零，超限软阈值转人工询问） |
+| `maxAutoRelayRounds` | `12` | 连续无人值守 `continue` 自动接力轮数上限（`standby` / `manual` / `ask` 归零，超限软阈值转人工询问） |
 | `minRelayIntervalSteps` | `3` | 接力后再次自动接力的最小主步数间隔（仅防退化乒乓） |
-| `defaultModel` | `"inherit"` | 默认继承原会话模型（无效时平滑回退 `"pro"`） |
+| `defaultModel` | `"inherit"` | 默认继承原会话模型（支持 Orchestrator 编排器模型识别；无效时平滑回退 `"pro"`） |
 | `inheritAnnotations` | `true` | 继承 `conversationGroupId`、`tags`、`pinned`、`starred` |
-| `autoArchiveSource` | `false` | 交接后是否自动归档原对话 |
+| `autoArchiveSource` | `true` | 交接后自动归档原对话（解锁时自动取消归档并恢复标题与标签） |
+| `autoStandbyOnSoftStop` | `false` | 软阈值（55%–79%）收口默认跳过空转 `standby` 建窗（跨 80% 危险线、`ask` 模式或手动交接正常触发） |
 
 ## 数据目录与测试
 
@@ -120,7 +121,9 @@ cd antigravity-session-handoff
 
 [MIT](./LICENSE)
 
-## Changelog (v2.4.0)
+## Changelog (v2.4.2)
 
+- **v2.4.2**：直读 Antigravity 原生 `conversations/<id>.db` 的 `USER_INPUT` / `gen_metadata` protobuf `plannerConfig` 精确识别 Orchestrator 编排器配置（`planExecuteConfig.executionModel` 与 `M537`/`M667`/`M681`），交接优先继承 `gemini-pro-orchestrator-neon` / `gemini-pro-orchestrator` / `gemini-pro-orchestrator-argon`（不再因动态路由子步误降级为静态单模型，切回静态模型时尊重最新 `USER_INPUT`），并在 `chains.json` 持久化 `resolvedModel` 与 `projectId` 跨轮透传；`create_handoff_conversation` 将 `sourceConversationId` 纳入必填并在服务端 fail-closed（`MISSING_SOURCE_CONVERSATION_ID`）且在 Hook 参数前置，彻底杜绝遗漏 ID 导致掉到 `outside-of-project`；修复 `loadNodeSqlite()` 并发首调竞态。
+- **v2.4.1**：`standby` 首屏瘦身为 6–10 行极简卡片（一句话现状 + 完整保留待选选项 + 归档链接）；默认 `autoStandbyOnSoftStop: false`（55%–79% 软阈值收口免开空窗）与 `autoArchiveSource: true`（单次归档+标记，解锁自动恢复）；无损清洗与语义去重 `pinnedConstraints`；防普通粗体状态列表误命中选项；`PreInvocation` 全分支补齐后台任务护栏与自包含参数；`handoff_configure` 同步瘦身。
 - **v2.4.0**：`maxAutoRelayRounds` 默认由 `5` 提至 `12`，且 `consecutiveAutoRounds` 仅累计自动 `continue` 轮次（`standby` / `manual` / `ask` 人工介入自动归零，彻底消除 `(6/5)`）；松绑 `standby` 接收卡片硬配额，要求按实际数量无损保留全部关键 commit/Issue/mem ID、待选选项（编号/差异/参数/推荐标识）与未覆盖边界；仅 `standby` 启用来源末尾选项/提示段定向尾部摘录（≤ 800 字、尾保真脱敏，不污染 `continue`）；弹性摘要字数引导（一般 800–2500 字，不注水不删选项）；`recentUserDirectives` 放宽至 `4 × 260`，约束透传调为 `Stop: 12 / PreInvocation: 6 (≤120字)`。
 - **v2.3.1**：`discoverLsEndpoints` 优先匹配 `pid === process.ppid` 的 `daemon/*.json` 宿主 `language_server`（免疫重启跨代 `ANTIGRAVITY_*` env 残留），网络错误/`401`/`403` 自动回退其他存活 `daemon/*.json` 并透出脱敏诊断（零 token）；`envStale` 时忽略残留 `ANTIGRAVITY_CONVERSATION_ID`；`handoff_status` 将双份历史表瘦身为 `handedOffCount`/`snoozedCount` 并暴露 `lsEndpoint`。

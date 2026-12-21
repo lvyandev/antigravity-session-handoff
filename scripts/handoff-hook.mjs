@@ -59,7 +59,7 @@ function buildCriticalMessage({ conversationId, decision, config, cwd, rootGoal,
   const bgGuardLine =
     `后台任务护栏：若仍有运行中的后台命令或子代理，未达高危档（<${highTier}%）时务必先等全部后台回调收齐结果后再交接（避免旧窗锁后丢结果、新窗同目录撞锁重跑）；若已 ≥${highTier}% 须立即逃生，先 manage_task(kill) 终止会与新窗写盘冲突的构建/测试任务再交接。`;
   const selfContainedToolCall =
-    `ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(无接力前缀)","summaryMarkdown":"6段结构（保留全部关键commit/Issue/mem ID与待选选项，不删关键参数）: ## 1. 目标与背景(原始目标+验收标准+当前阶段) / ## 2. 已完成成果与关键文件 / ## 3. 真实验证结果 / ## 4. 未完成事项与阻塞点(保留待选选项与差异) / ## 5. 关键约束与避坑 / ## 6. 新会话第一步动作","sourceConversationId":"${conversationId}"${cwdArg},"triggerReason":"${decision.triggerKind === 'auto_critical' ? 'auto_critical' : 'ask'}","startMode":"continue 或已完结时 standby"}`;
+    `ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(无接力前缀)","sourceConversationId":"${conversationId}"${cwdArg},"triggerReason":"${decision.triggerKind === 'auto_critical' ? 'auto_critical' : 'ask'}","startMode":"continue 或已完结时 standby","summaryMarkdown":"6段结构（保留全部关键commit/Issue/mem ID与待选选项，不删关键参数）: ## 1. 目标与背景(原始目标+验收标准+当前阶段) / ## 2. 已完成成果与关键文件 / ## 3. 真实验证结果 / ## 4. 未完成事项与阻塞点(保留待选选项与差异) / ## 5. 关键约束与避坑 / ## 6. 新会话第一步动作"}`;
 
   if (decision.triggerKind === 'auto_critical') {
     return [

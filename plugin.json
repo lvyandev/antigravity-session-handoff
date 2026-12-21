@@ -1,8 +1,8 @@
 {
   "name": "session-handoff",
   "displayName": "Session Handoff",
-  "version": "2.4.1",
-  "description": "直读 usage-monitor 主会话 SQLite 账本（去子代理污染），极速 PreInvocation 轮内危险线快滤与全分支自包含单轮交接契约、LS ppid 优先发现与 daemon 自愈、status/configure 双瘦身、maxAutoRelayRounds 默认 12 且人工介入归零、极简保选项 standby 首屏卡片、软阈值收口免开空窗、自动归档原窗与语义去重硬性约束。",
+  "version": "2.4.2",
+  "description": "直读 usage-monitor 主会话 SQLite 与 Antigravity 原生 conversations/*.db 精确继承 Orchestrator 编排器模型、强校验 sourceConversationId 杜绝掉出项目目录、极速 PreInvocation 轮内危险线快滤与全分支自包含单轮交接契约、LS ppid 优先自愈、status/configure 双瘦身、极简保选项 standby 首屏卡片、软阈值免开空窗、自动归档原窗与语义去重硬性约束。",
   "author": {
     "name": "lvyandev",
     "url": "https://github.com/lvyandev"

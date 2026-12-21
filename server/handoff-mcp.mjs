@@ -32,6 +32,7 @@ import {
   mergePinnedConstraints,
   parseHandoffHeader,
   pruneHandoffArchives,
+  readConversationConfiguredModel,
   readJsonSafe,
   readPendingState,
   recordChainEntry,
@@ -287,19 +288,19 @@ const TOOLS = [
       'Archive a structured handoff summary locally, persist durable relay lineage, and create a new Antigravity conversation in the same project (inheriting model/group/tags when configured). Triggered automatically by Stop/critical hooks in auto mode, or after user confirmation in ask mode / explicit manual request. Idempotent per source conversation. After returning HANDOFF_COMPLETE, STOP immediately.',
     inputSchema: {
       type: 'object',
-      required: ['title', 'summaryMarkdown'],
+      required: ['title', 'summaryMarkdown', 'sourceConversationId'],
       properties: {
         title: {
           type: 'string',
           description: 'Concise topic title WITHOUT any "接力" prefix; the server automatically prepends "接力#N：".',
         },
+        sourceConversationId: {
+          type: 'string',
+          description: 'REQUIRED current/source conversation UUID to link, lock, archive, and inherit project/environment/model (including Orchestrator)/group from. Never omit unless explicitly passing projectId.',
+        },
         summaryMarkdown: {
           type: 'string',
           description: 'Structured 6-section Markdown handoff summary (min 120 chars: goal, completed work, verified results, pending items, pitfalls, first next step).',
-        },
-        sourceConversationId: {
-          type: 'string',
-          description: 'Source conversation ID to link, lock, and inherit project/environment/model/group from.',
         },
         startMode: {
           type: 'string',
@@ -604,8 +605,17 @@ async function createHandoffLocked({
   }
 
   const state = sourceConversationId ? readPendingState(sourceConversationId) : {};
-  const metrics = sourceConversationId ? await getConversationMetrics(sourceConversationId) : null;
+  const [metrics, configuredModel] = sourceConversationId
+    ? await Promise.all([
+        getConversationMetrics(sourceConversationId),
+        readConversationConfiguredModel(sourceConversationId),
+      ])
+    : [null, null];
   const effectiveCwd = String(args.cwd || '').trim() || metrics?.workspacePath || '';
+  const rawLineagePreview = resolveRelayLineage(sourceConversationId, sourceTitle, config);
+  if (!explicitProject && !projectId && rawLineagePreview.projectId && rawLineagePreview.projectId !== 'outside-of-project') {
+    projectId = rawLineagePreview.projectId;
+  }
   const effResolved = resolveEffectiveConfig(config, {
     projectId,
     cwd: effectiveCwd,
@@ -624,6 +634,8 @@ async function createHandoffLocked({
         rootGoal: '',
         pinnedConstraints: [],
         prevArchivePath: '',
+        resolvedModel: rawLineage.resolvedModel || '',
+        projectId: rawLineage.projectId || '',
       }
     : rawLineage;
   const relayRound = lineage.sourceRelayRound + 1;
@@ -734,6 +746,8 @@ async function createHandoffLocked({
     defaultModel: effConfig.defaultModel,
     lastSeenModelName: state?.lastSeenModelName || '',
     metrics,
+    configuredModel,
+    lineageResolvedModel: rawLineage.resolvedModel || '',
   });
   const requestedModel =
     String(args.model || '').trim() || String(effConfig.defaultModel || 'inherit').trim();
@@ -892,6 +906,7 @@ async function createHandoffLocked({
       rootGoal,
       pinnedConstraints,
       startMode,
+      resolvedModel,
       projectId: projectId || null,
       createdAt,
     });
@@ -1090,7 +1105,10 @@ async function handleToolCall(name, rawArgs) {
     const convId = String(
       args.conversationId || resolveFallbackEnvConversationId() || metricsAny.cascadeId || ''
     ).trim();
-    const metrics = await getConversationMetrics(convId);
+    const [metrics, configuredModel] = await Promise.all([
+      getConversationMetrics(convId),
+      convId ? readConversationConfiguredModel(convId) : Promise.resolve(null),
+    ]);
 
     let conversation = null;
     let lsError = null;
@@ -1161,10 +1179,13 @@ async function handleToolCall(name, rawArgs) {
       pinnedConstraints: lineage.pinnedConstraints || [],
       isSubagent: Boolean(metrics.isSubagent || conversation?.parentConversationId),
       lastSeenModelName: pending?.lastSeenModelName || null,
+      configuredModel,
       resolvedModelPreview: resolveModelCandidates({
         defaultModel: effCfg.defaultModel,
         lastSeenModelName: pending?.lastSeenModelName || '',
         metrics,
+        configuredModel,
+        lineageResolvedModel: lineage.resolvedModel || '',
       }),
       criticalTiersFired: Array.isArray(pending?.criticalTiersFired) ? pending.criticalTiersFired : [],
       autoBlockedReason: decision.autoBlockedReason || pending?.autoBlockedReason || null,
@@ -1379,6 +1400,11 @@ async function handleToolCall(name, rawArgs) {
     const sourceConversationId = String(
       args.sourceConversationId || resolveFallbackEnvConversationId() || ''
     ).trim();
+    if (!sourceConversationId && !String(args.projectId || '').trim()) {
+      throw new Error(
+        'MISSING_SOURCE_CONVERSATION_ID: 缺少 sourceConversationId（当前会话 UUID），无法继承所属项目、模型（含 Orchestrator）与接力链，已阻止降级创建到 outside-of-project。请务必传入 sourceConversationId（见 Hook 提示）后重试。'
+      );
+    }
 
     // 幂等：同一来源会话已交接过则直接返回既有新会话
     const existingHandoff = sourceConversationId ? config.handedOff?.[sourceConversationId] : null;

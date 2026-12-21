@@ -39,6 +39,7 @@ import {
   mergePinnedConstraints,
   normalizeConfig,
   pruneHandoffArchives,
+  readConversationConfiguredModel,
   readPendingState,
   readUsageMonitorLedgerSession,
   recordChainEntry,
@@ -902,7 +903,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.4.1');
+        assert.equal(responses[0].result.serverInfo.version, '2.4.2');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
@@ -1995,4 +1996,136 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
       assert.match(stopCritRes.reason, /<session-handoff-auto>/);
       assert.match(stopCritRes.reason, /"triggerReason":"auto_critical"/);
     }));
+
+  it('v2.4.2 detects Orchestrator from native conversation .db, preserves it on inherit handoff, respects static switch-back, and rejects missing sourceConversationId', async () => {
+    const encodeVarint = (n) => {
+      let v = BigInt(n);
+      const bytes = [];
+      do {
+        let b = Number(v & 0x7fn);
+        v >>= 7n;
+        if (v > 0n) b |= 0x80;
+        bytes.push(b);
+      } while (v > 0n);
+      return Buffer.from(bytes);
+    };
+    const pbVarint = (fn, n) => Buffer.concat([encodeVarint((fn << 3) | 0), encodeVarint(n)]);
+    const pbBytes = (fn, payload) => {
+      const b = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8');
+      return Buffer.concat([encodeVarint((fn << 3) | 2), encodeVarint(b.length), b]);
+    };
+    const encodePlannerConfig = ({ planModelInt = 0, execModelInt = 0, modelName = '' }) =>
+      Buffer.concat([
+        planModelInt ? pbVarint(1, planModelInt) : Buffer.alloc(0),
+        modelName ? pbBytes(28, modelName) : Buffer.alloc(0),
+        execModelInt ? pbBytes(60, pbVarint(1, execModelInt)) : Buffer.alloc(0),
+      ]);
+    const encodeUserInputStep = (pcBuf) => pbBytes(19, pbBytes(12, pbBytes(1, pcBuf)));
+    const encodeGenMeta = (pcBuf) => pbBytes(3, pcBuf);
+
+    const createConvDb = (dbPath, userInputs = [], genMetas = []) => {
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.exec(`
+          CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB);
+          CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+        `);
+        const insStep = db.prepare('INSERT INTO steps VALUES (?, 14, ?)');
+        for (const u of userInputs) insStep.run(u.idx, u.blob);
+        const insGen = db.prepare('INSERT INTO gen_metadata VALUES (?, ?)');
+        for (const g of genMetas) insGen.run(g.idx, g.blob);
+      } finally {
+        db.close();
+      }
+    };
+
+    const mockLs = await startMockLs();
+    try {
+      await withTempEnv(async ({ dir, env }) => {
+        const convDir = join(dir, 'conversations');
+        mkdirSync(convDir, { recursive: true });
+        const testEnv = {
+          ...env,
+          ANTIGRAVITY_CONVERSATION_ID: '',
+          SESSION_HANDOFF_CONVERSATIONS_DIR: convDir,
+          ANTIGRAVITY_LS_ADDRESS: mockLs.address,
+          ANTIGRAVITY_CSRF_TOKEN: mockLs.csrfToken,
+        };
+
+        // 1. Custom Orchestrator Neon (UI: Neon XHigh M535 planner + Helium XHigh M559 executor)
+        createConvDb(
+          join(convDir, 'orch-neon-1.db'),
+          [{ idx: 0, blob: encodeUserInputStep(encodePlannerConfig({ planModelInt: 1535, execModelInt: 1559 })) }],
+          [{ idx: 5, blob: encodeGenMeta(encodePlannerConfig({ planModelInt: 1559, execModelInt: 1559, modelName: 'gemini-helium-xhigh' })) }]
+        );
+        const cfgOrch = await readConversationConfiguredModel('orch-neon-1', testEnv);
+        assert.equal(cfgOrch.source, 'user_input');
+        assert.equal(cfgOrch.isOrchestrator, true);
+        assert.equal(cfgOrch.orchestratorVariant, 'neon');
+        assert.equal(cfgOrch.orchestratorModelId, 'gemini-pro-orchestrator-neon');
+
+        // 2. User later switched back from Orchestrator to static Neon XHigh (no executionModel on newest USER_INPUT)
+        createConvDb(
+          join(convDir, 'switch-static.db'),
+          [
+            { idx: 0, blob: encodeUserInputStep(encodePlannerConfig({ planModelInt: 1535, execModelInt: 1559 })) },
+            { idx: 10, blob: encodeUserInputStep(encodePlannerConfig({ planModelInt: 1535, modelName: 'gemini-4-neon-xhigh' })) },
+          ],
+          []
+        );
+        const cfgStatic = await readConversationConfiguredModel('switch-static', testEnv);
+        assert.equal(cfgStatic.source, 'user_input');
+        assert.equal(cfgStatic.isOrchestrator, false);
+        assert.equal(cfgStatic.planModel, 'MODEL_PLACEHOLDER_M535');
+
+        // 3. Unattended handoff round (empty USER_INPUT, gen_metadata has Carbon Orchestrator M667)
+        createConvDb(
+          join(convDir, 'orch-carbon-r2.db'),
+          [{ idx: 0, blob: Buffer.from([8, 14]) }],
+          [{ idx: 0, blob: encodeGenMeta(encodePlannerConfig({ planModelInt: 1667, execModelInt: 1669, modelName: 'gemini-pro-orchestrator' })) }]
+        );
+        const cfgCarbon = await readConversationConfiguredModel('orch-carbon-r2', testEnv);
+        assert.equal(cfgCarbon.source, 'gen_metadata');
+        assert.equal(cfgCarbon.isOrchestrator, true);
+        assert.equal(cfgCarbon.orchestratorModelId, 'gemini-pro-orchestrator');
+
+        // 4. End-to-end MCP: inherit picks gemini-pro-orchestrator-neon even when lastSeenModelName was helium!
+        mockLs.convs.set('orch-neon-1', {
+          id: 'orch-neon-1',
+          metadata: { projectId: 'proj-mir', environmentId: 'env-mir', tags: [] },
+          annotations: { title: 'Orch Task' },
+          state: { runState: 'RUN_STATE_RUNNING' },
+        });
+        writePendingState('orch-neon-1', { lastSeenModelName: 'gemini-helium-xhigh' }, testEnv);
+
+        const responses = await callMcpBatch(
+          [
+            // Missing sourceConversationId & missing projectId MUST fail-closed (never drop to outside-of-project!)
+            { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'No Source', summaryMarkdown: makeSummary(), cwd: '/tmp/mir' } } },
+            // With sourceConversationId: inherits Orchestrator Neon + proj-mir
+            { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Keep Orch', summaryMarkdown: makeSummary(), sourceConversationId: 'orch-neon-1', triggerReason: 'auto_critical' } } },
+            // handoff_status surfaces configuredModel and resolvedModelPreview with Orchestrator first
+            { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'handoff_status', arguments: { conversationId: 'orch-neon-1' } } },
+          ],
+          testEnv
+        );
+
+        assert.equal(responses[0].result.isError, true);
+        assert.match(responses[0].result.content[0].text, /MISSING_SOURCE_CONVERSATION_ID/);
+        assert.equal(mockLs.calls.filter((c) => c.method === 'CreateConversation').length, 1);
+
+        assert.equal(responses[1].result.isError, false);
+        const created = JSON.parse(responses[1].result.content[0].text);
+        assert.equal(created.resolvedModel, 'gemini-pro-orchestrator-neon');
+        assert.equal(created.projectId, 'proj-mir');
+
+        const st = JSON.parse(responses[2].result.content[0].text);
+        assert.equal(st.configuredModel.isOrchestrator, true);
+        assert.equal(st.resolvedModelPreview[0], 'gemini-pro-orchestrator-neon');
+        assert.equal(st.resolvedModelPreview[1], 'MODEL_PLACEHOLDER_M537');
+      });
+    } finally {
+      await mockLs.close();
+    }
+  });
 });
