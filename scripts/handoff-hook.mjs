@@ -48,7 +48,10 @@ function buildCriticalMessage({ conversationId, decision, cwd, rootGoal, pinnedC
   const anchorLines = [];
   if (rootGoal) anchorLines.push(`锚定原始目标（勿被子任务覆盖）：${truncateSmartMarkdown(rootGoal, 200)}`);
   if (Array.isArray(pinnedConstraints) && pinnedConstraints.length > 0) {
-    anchorLines.push(`跨轮硬约束：${pinnedConstraints.slice(0, 3).join('；')}`);
+    const compactConstraints = pinnedConstraints
+      .slice(0, 6)
+      .map((c) => truncateSmartMarkdown(c, 120));
+    anchorLines.push(`跨轮硬约束：${compactConstraints.join('；')}`);
   }
   if (decision.triggerKind === 'auto_critical') {
     return [
@@ -56,7 +59,7 @@ function buildCriticalMessage({ conversationId, decision, cwd, rootGoal, pinnedC
       `紧急接力（${decision.metricShort}）：${decision.reasons[0] || '突破危险线'}。`,
       ...anchorLines,
       '完成当前最小原子步骤后勿再开新子任务；直接单轮调用 call_mcp_tool（本指令已自包含完整参数，无需读取 SKILL.md 或 schema 文件）：',
-      `ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(无接力前缀)","summaryMarkdown":"6段结构: ## 1. 目标与背景(原始目标+验收标准+当前阶段) / ## 2. 已完成成果与关键文件 / ## 3. 真实验证结果 / ## 4. 未完成事项与阻塞点 / ## 5. 关键约束与避坑 / ## 6. 新会话第一步动作","sourceConversationId":"${conversationId}"${cwdArg},"triggerReason":"auto_critical","startMode":"continue 或已完结时 standby"}。返回 HANDOFF_COMPLETE 后仅回复新链接即停。`,
+      `ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(无接力前缀)","summaryMarkdown":"6段结构（保留全部关键commit/Issue/mem ID与待选选项，不删关键参数）: ## 1. 目标与背景(原始目标+验收标准+当前阶段) / ## 2. 已完成成果与关键文件 / ## 3. 真实验证结果 / ## 4. 未完成事项与阻塞点(保留待选选项与差异) / ## 5. 关键约束与避坑 / ## 6. 新会话第一步动作","sourceConversationId":"${conversationId}"${cwdArg},"triggerReason":"auto_critical","startMode":"continue 或已完结时 standby"}。返回 HANDOFF_COMPLETE 后仅回复新链接即停。`,
       '</session-handoff-critical>',
     ].join('\n');
   }

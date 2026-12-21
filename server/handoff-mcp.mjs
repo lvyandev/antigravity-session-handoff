@@ -19,6 +19,7 @@ import {
   evaluateHandoffDecision,
   evaluateSummaryQuality,
   extractActiveWorktreeDirs,
+  extractLastAssistantOptionsTailFromTranscript,
   extractPinnedConstraintsFromSummary,
   extractRootGoalFromSummary,
   extractUserGoalContextFromTranscript,
@@ -213,7 +214,7 @@ const TOOLS = [
         },
         maxAutoRelayRounds: {
           type: 'integer',
-          description: 'Maximum consecutive auto-relay rounds ("continue" mode) before falling back to ask mode at soft threshold (1-50, default 5). Standby rounds reset consecutive count.',
+          description: 'Maximum consecutive automatic relay rounds ("continue" mode via auto_soft/auto_critical) before falling back to ask mode at soft threshold (1-50, default 12). Standby, manual, and ask rounds reset consecutive count.',
         },
         minRelayIntervalSteps: {
           type: 'integer',
@@ -636,9 +637,11 @@ async function createHandoffLocked({
     : rawLineage;
   const relayRound = lineage.sourceRelayRound + 1;
   const rootConversationId = lineage.rootConversationId || sourceConversationId || '';
-  const nextConsecutiveAutoRounds = startMode === 'standby'
-    ? 0
-    : (resetChain ? 1 : lineage.consecutiveAutoRounds + 1);
+  const isAutoTrigger = triggerReason === 'auto_soft' || triggerReason === 'auto_critical';
+  const nextConsecutiveAutoRounds =
+    startMode === 'standby' || !isAutoTrigger
+      ? 0
+      : (resetChain ? 1 : lineage.consecutiveAutoRounds + 1);
   const title = formatRelayTitle(rawTitle, relayRound);
 
   // 自动软交接防线：仅累计连续无人值守 continue 轮数；standby 收口会归零，resetChain 显式开新阶段
@@ -721,6 +724,19 @@ async function createHandoffLocked({
     rootOriginRequest,
     srcGoalCtx.recentUserDirectives
   );
+  // 仅在 standby 模式附加来源最后一条实质回复的尾部选项/提示原文兜底（continue 模式不附旧回复以免毒化执行）
+  const lastOptionsTail =
+    startMode === 'standby' && sourceConversationId
+      ? extractLastAssistantOptionsTailFromTranscript('', sourceConversationId)
+      : '';
+  const optionsFallbackSection = lastOptionsTail
+    ? [
+        '## 上轮收尾待选选项与提示原文兜底（自动摘录，防复述遗漏）',
+        '> 以下摘自来源会话最后一条实质回复的尾部选项/提示段；复述卡片时须对照核验，确保编号选项、差异参数与提示均未遗漏。',
+        '',
+        lastOptionsTail,
+      ].join('\n')
+    : '';
 
   const modelCandidates = resolveModelCandidates({
     requestedModel: args.model,
@@ -772,6 +788,7 @@ async function createHandoffLocked({
       `- **归属项目**: ${meta.projectId || 'outside-of-project'}`,
       '',
       summaryMarkdown,
+      ...(optionsFallbackSection ? ['', optionsFallbackSection] : []),
       ...(anchoredSection ? ['', anchoredSection] : []),
       ...(envSection ? ['', envSection] : []),
       '',
@@ -789,16 +806,19 @@ async function createHandoffLocked({
     promptLines.push('', anchoredSection);
   }
   promptLines.push('', '---', '', summaryMarkdown);
+  if (optionsFallbackSection) {
+    promptLines.push('', optionsFallbackSection);
+  }
   if (envSection) {
     promptLines.push('', envSection);
   }
   promptLines.push('', '---', '');
   if (startMode === 'standby') {
     promptLines.push(
-      '【交接归档待命】上一阶段任务已收口，当前进入待命状态。本轮请**不要调用任何工具、不要修改任何文件、不要开始执行任务**，改为输出一张精炼的「交接接收卡片」后等待用户拍板：',
-      '1. **1 句确认**：已接收的原始目标锚点与上轮收口状态（含关键 commit/Issue ID，如无则省略）；',
-      '2. **剩余待办 / 可选下一步**（2–4 条短项，来自第 4/6 节，便于用户直接选下一步）；',
-      '3. **未覆盖边界 / 硬红线**（1–2 条，来自第 3/5 节，无则省略）。'
+      '【交接归档待命】上一阶段任务已收口，当前进入待命状态。本轮请**不要调用任何工具、不要修改任何文件、不要开始执行任务**，改为输出一张结构清晰、**信息完整不丢细节**的「交接接收卡片」后等待用户拍板：',
+      '1. **已接收状态与关键成果**：确认原始目标锚点与上轮收口结论，**完整保留所有关键 commit、Issue/PR ID、记忆 ID 与主要产出**（按实际要点列清，不要强行压成一句话）；',
+      '2. **待选选项 / 可选下一步**：对照第 4/6 节及「上轮收尾待选选项与提示原文兜底」（如有），**按实际数量完整列出全部待选选项与待办**，保留原编号、核心差异/关键参数与推荐标识，**严禁删减或合并选项**；',
+      '3. **未覆盖边界与硬红线**：完整列出第 3/5 节中所有重要未覆盖边界、阻塞前置与硬红线（无则省略）。'
     );
   } else {
     promptLines.push(

@@ -120,6 +120,7 @@ cd antigravity-session-handoff
 
 [MIT](./LICENSE)
 
-## Changelog (v2.3.1)
+## Changelog (v2.4.0)
 
+- **v2.4.0**：`maxAutoRelayRounds` 默认由 `5` 提至 `12`，且 `consecutiveAutoRounds` 仅累计自动 `continue` 轮次（`standby` / `manual` / `ask` 人工介入自动归零，彻底消除 `(6/5)`）；松绑 `standby` 接收卡片硬配额，要求按实际数量无损保留全部关键 commit/Issue/mem ID、待选选项（编号/差异/参数/推荐标识）与未覆盖边界；仅 `standby` 启用来源末尾选项/提示段定向尾部摘录（≤ 800 字、尾保真脱敏，不污染 `continue`）；弹性摘要字数引导（一般 800–2500 字，不注水不删选项）；`recentUserDirectives` 放宽至 `4 × 260`，约束透传调为 `Stop: 12 / PreInvocation: 6 (≤120字)`。
 - **v2.3.1**：`discoverLsEndpoints` 优先匹配 `pid === process.ppid` 的 `daemon/*.json` 宿主 `language_server`（免疫重启跨代 `ANTIGRAVITY_*` env 残留），网络错误/`401`/`403` 自动回退其他存活 `daemon/*.json` 并透出脱敏诊断（零 token）；`envStale` 时忽略残留 `ANTIGRAVITY_CONVERSATION_ID`；`handoff_status` 将双份历史表瘦身为 `handedOffCount`/`snoozedCount` 并暴露 `lsEndpoint`。

@@ -27,6 +27,7 @@ import {
   evaluateHandoffDecision,
   evaluateSummaryQuality,
   extractActiveWorktreeDirs,
+  extractLastAssistantOptionsTailFromTranscript,
   extractPinnedConstraintsFromSummary,
   extractRootGoalFromSummary,
   extractUserGoalContextFromTranscript,
@@ -851,7 +852,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
             { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'list_handoffs', arguments: { limit: 5 } } },
             // Round 2 inherits rootGoal, pinnedConstraints, and prevArchivePath automatically (after standby round)
             { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'handoff_configure', arguments: { maxAutoRelayRounds: 5 } } },
-            { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Phase 3', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-1', startMode: 'continue', triggerReason: 'manual' } } },
+            { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Phase 3', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-1', startMode: 'continue', triggerReason: 'auto_soft' } } },
             // auto_soft safeguard rejects when consecutive continue rounds reach maxAutoRelayRounds
             { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'handoff_configure', arguments: { maxAutoRelayRounds: 1 } } },
             { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Blocked Auto', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-2', triggerReason: 'auto_soft' } } },
@@ -863,7 +864,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.3.1');
+        assert.equal(responses[0].result.serverInfo.version, '2.4.0');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
@@ -1665,5 +1666,163 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
         await new Promise((resolve) => badAuthSrv.server.close(resolve));
       }
     });
+  });
+
+  it('v2.4 defaults maxAutoRelayRounds to 12 and resets consecutiveAutoRounds on ask/manual intervention', async () => {
+    assert.equal(DEFAULT_CONFIG.maxAutoRelayRounds, 12);
+    const mockLs = await startMockLs();
+    try {
+      await withTempEnv(async ({ env }) => {
+        saveConfig({ maxAutoRelayRounds: 2 }, env);
+        // Seed conversation already at 2/2 consecutive auto rounds
+        recordChainEntry(
+          'capped-src',
+          {
+            sourceConversationId: 'root-x',
+            rootConversationId: 'root-x',
+            relayRound: 5,
+            consecutiveAutoRounds: 2,
+            startMode: 'continue',
+            createdAt: new Date().toISOString(),
+          },
+          env
+        );
+        const mcpEnv = {
+          ...env,
+          ANTIGRAVITY_LS_ADDRESS: mockLs.address,
+          ANTIGRAVITY_CSRF_TOKEN: mockLs.csrfToken,
+        };
+        const responses = await callMcpBatch(
+          [
+            // 1. auto_soft blocked at 2/2
+            { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Blocked Auto', summaryMarkdown: makeSummary(), sourceConversationId: 'capped-src', startMode: 'continue', triggerReason: 'auto_soft' } } },
+            // 2. ask (user confirmed) succeeds and resets consecutiveAutoRounds to 0 (no 3/2!)
+            { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'User Confirmed', summaryMarkdown: makeSummary(), sourceConversationId: 'capped-src', startMode: 'continue', triggerReason: 'ask' } } },
+            // 3. Subsequent auto_soft succeeds with consecutiveAutoRounds = 1
+            { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Auto After Ask', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-1', startMode: 'continue', triggerReason: 'auto_soft' } } },
+            // 4. manual handoff also resets consecutiveAutoRounds to 0
+            { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Manual Reset', summaryMarkdown: makeSummary(), sourceConversationId: 'new-conv-2', startMode: 'continue', triggerReason: 'manual' } } },
+          ],
+          mcpEnv
+        );
+
+        assert.equal(responses[0].result.isError, true);
+        assert.match(responses[0].result.content[0].text, /AUTO_RELAY_LIMIT_REACHED/);
+
+        assert.equal(responses[1].result.isError, false);
+        const rAsk = JSON.parse(responses[1].result.content[0].text);
+        assert.equal(rAsk.relayRound, 6);
+        assert.equal(rAsk.consecutiveAutoRounds, 0);
+
+        assert.equal(responses[2].result.isError, false);
+        const rAuto = JSON.parse(responses[2].result.content[0].text);
+        assert.equal(rAuto.relayRound, 7);
+        assert.equal(rAuto.consecutiveAutoRounds, 1);
+
+        assert.equal(responses[3].result.isError, false);
+        const rManual = JSON.parse(responses[3].result.content[0].text);
+        assert.equal(rManual.relayRound, 8);
+        assert.equal(rManual.consecutiveAutoRounds, 0);
+      });
+    } finally {
+      await mockLs.close();
+    }
+  });
+
+  it('v2.4 preserves standby tail options verbatim (redacted, tail-biased), skips continue noise, and keeps 4x260 directives', async () => {
+    const mockLs = await startMockLs();
+    try {
+      await withTempEnv(async ({ dir, geminiDir, env }) => {
+        const srcStandbyId = 'src-standby-opts';
+        const srcContinueId = 'src-continue-noise';
+
+        // Prepare source transcript for standby with long intro + 4 tail options + secret + trailing receipt
+        const standbyLogDir = join(geminiDir, 'antigravity', 'brain', srcStandbyId, '.system_generated', 'logs');
+        mkdirSync(standbyLogDir, { recursive: true });
+        const longIntro = '已完成大量文件修改：' + '修改细节说明。'.repeat(180);
+        const optionsBlock = [
+          '### 建议你按以下选项拍板：',
+          '1. **方案 A（推荐）**：直接发版 `v1.8.1`，保留 `GM_INTERNAL_SECRET` 强校验（token=sk-9999999999abcdefghijkl）。',
+          '2. **方案 B**：仅更新测试服并观察 24 小时。',
+          '3. **方案 C**：先回滚 `#1481` 迁移项再单独验收 `#1482`。',
+          '4. **方案 D**：暂停发版，先排查 `#1473` 坐骑标签。',
+        ].join('\n');
+        const standbyLines = [
+          JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n原始主任务：完成全部行会重构与发版核查\n</USER_REQUEST>' }),
+          JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n修正指令一：' + '必须保留原有权限校验逻辑'.repeat(16) + '\n</USER_REQUEST>' }),
+          JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n修正指令二：不要改动 main 分支\n</USER_REQUEST>' }),
+          JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n修正指令三：所有遥测端点保持只读\n</USER_REQUEST>' }),
+          JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n修正指令四：记得补齐单测与真机读回\n</USER_REQUEST>' }),
+          JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: `${longIntro}\n\n${optionsBlock}` }),
+          JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: '本会话已锁定并完成交接，请前往新对话继续。' }),
+        ];
+        const standbyTr = join(standbyLogDir, 'transcript.jsonl');
+        writeFileSync(standbyTr, `${standbyLines.join('\n')}\n`, 'utf8');
+
+        // Direct unit assertions on extractLastAssistantOptionsTailFromTranscript & 4x260 recentUserDirectives
+        const tailOpts = extractLastAssistantOptionsTailFromTranscript(standbyTr);
+        assert.match(tailOpts, /方案 A（推荐）/);
+        assert.match(tailOpts, /方案 D/);
+        assert.ok(!tailOpts.includes('sk-9999999999'), 'secret in options tail must be redacted');
+        assert.match(tailOpts, /\[REDACTED_API_KEY\]/);
+        assert.ok(!tailOpts.includes('已完成大量文件修改'), 'redundant long intro must not be dragged in');
+
+        // Tail-biased truncation when options section itself exceeds maxChars keeps the final option
+        const tightTail = extractLastAssistantOptionsTailFromTranscript(standbyTr, '', env, dir, { maxChars: 110 });
+        assert.ok(tightTail.startsWith('…\n'));
+        assert.match(tightTail, /方案 D/);
+
+        // Plain reply without any options/prompt signals returns empty string
+        const plainTr = join(dir, 'plain.jsonl');
+        writeFileSync(
+          plainTr,
+          `${JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: '已完成全部文件修改并推送到 dev 分支，单测全部通过，无遗留项。' })}\n`,
+          'utf8'
+        );
+        assert.equal(extractLastAssistantOptionsTailFromTranscript(plainTr), '');
+
+        const goalCtx = extractUserGoalContextFromTranscript(standbyTr);
+        assert.equal(goalCtx.recentUserDirectives.length, 4);
+        assert.ok(goalCtx.recentUserDirectives[0].length > 180 && goalCtx.recentUserDirectives[0].length <= 260);
+
+        // Prepare source transcript for continue mode (should NOT attach options fallback)
+        const continueLogDir = join(geminiDir, 'antigravity', 'brain', srcContinueId, '.system_generated', 'logs');
+        mkdirSync(continueLogDir, { recursive: true });
+        writeFileSync(
+          join(continueLogDir, 'transcript.jsonl'),
+          `${JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: optionsBlock })}\n`,
+          'utf8'
+        );
+
+        const mcpEnv = {
+          ...env,
+          ANTIGRAVITY_LS_ADDRESS: mockLs.address,
+          ANTIGRAVITY_CSRF_TOKEN: mockLs.csrfToken,
+        };
+        const responses = await callMcpBatch(
+          [
+            { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Standby Full Options', summaryMarkdown: makeSummary(), sourceConversationId: srcStandbyId, startMode: 'standby', triggerReason: 'auto_soft' } } },
+            { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'create_handoff_conversation', arguments: { title: 'Continue No Old Reply', summaryMarkdown: makeSummary(), sourceConversationId: srcContinueId, startMode: 'continue', triggerReason: 'auto_critical' } } },
+          ],
+          mcpEnv
+        );
+
+        assert.equal(responses[0].result.isError, false);
+        assert.equal(responses[1].result.isError, false);
+
+        const standbyCall = mockLs.calls.find((c) => c.method === 'CreateConversation' && c.body.title === '接力#1：Standby Full Options');
+        const continueCall = mockLs.calls.find((c) => c.method === 'CreateConversation' && c.body.title === '接力#1：Continue No Old Reply');
+
+        assert.match(standbyCall.body.prompt[0].text, /上轮收尾待选选项与提示原文兜底/);
+        assert.match(standbyCall.body.prompt[0].text, /方案 D/);
+        assert.match(standbyCall.body.prompt[0].text, /严禁删减或合并选项/);
+        assert.ok(!standbyCall.body.prompt[0].text.includes('2–4 条短项'));
+        assert.ok(!standbyCall.body.prompt[0].text.includes('sk-9999999999'));
+
+        assert.ok(!continueCall.body.prompt[0].text.includes('上轮收尾待选选项与提示原文兜底'));
+      });
+    } finally {
+      await mockLs.close();
+    }
   });
 });
