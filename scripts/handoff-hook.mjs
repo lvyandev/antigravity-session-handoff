@@ -5,6 +5,7 @@ import {
   loadConfig,
   readPendingState,
   resolveEffectiveConfig,
+  resolveLatestHandoffTarget,
   resolveRelayLineage,
   truncateSmartMarkdown,
   writePendingState,
@@ -30,14 +31,20 @@ function emit(systemMessage = '', userMarkdown = '') {
   process.stdout.write(JSON.stringify({ injectSteps: [{ systemMessage: msgObj }] }));
 }
 
-/** 已交接会话：极简锁定提示（配合 PreToolUse 硬锁） */
-function buildLockedMessage(conversationId, info) {
-  const t = info.title || info.newConversationId;
+/** 已交接会话：极简锁定提示（支持将排队/补充用户指令原样转交至接力链终点） */
+function buildLockedMessage(conversationId, target) {
+  const targetId = target.targetConversationId;
+  const t = target.title || targetId;
   return [
     '<session-handoff-locked>',
-    `本会话 (${conversationId}) 已交接至 [${t}](conversation://${info.newConversationId})，原对话已硬锁定。`,
-    `严禁继续执行原任务或再次交接，仅用 1-2 句引导用户前往新对话；回复链接必须原样复制 conversation://${info.newConversationId}（严禁写成原会话 ID ${conversationId}）。`,
-    `仅当用户明确要求「在原对话继续 / 解锁」时，先调用 handoff_configure({ reopenConversationId: "${conversationId}" })。`,
+    `本会话 (${conversationId}) 已交接至 [${t}](conversation://${targetId})，原对话已硬锁定。`,
+    `严禁在本会话继续执行原任务、改文件、跑命令或再次交接；回复链接必须原样复制 conversation://${targetId}（严禁写成原会话 ID ${conversationId}）。`,
+    `1. 若用户明确要求「在原对话继续 / 解锁」，不要转交，先调用 handoff_configure({ reopenConversationId: "${conversationId}" })。`,
+    `2. 否则，若收到任何真实用户指令、问题或补充（含交接前排队、交接后才递送的消息），立即调用 send_message 原样无损转交至接力链最新会话：`,
+    `   - Recipient: "${targetId}"（原样复制，严禁修改）`,
+    `   - Message: 以「[来自交接前原会话 ${conversationId} 的排队/补充用户指令 — 请作为用户最新指示优先处理；若当前处于 standby 待命请立即按用户要求响应]\\n」开头，后接用户消息原文、全部 @[Quote] 上下文与参数（严禁截断或改写）。`,
+    '   - 若宿主因 Orchestrator 注入 `[plan review due]` 要求先调 `enter_plan_mode`，先调用 `enter_plan_mode`，随后立即调用 `send_message` 完成转交。',
+    `   - 转交成功后仅用 1-2 句确认已原样转交至 [${t}](conversation://${targetId}) 即停；若 send_message 失败，简要说明原因、给出新链接并原样附上用户消息方便复制。`,
     '</session-handoff-locked>',
   ].join('\n');
 }
@@ -57,7 +64,7 @@ function buildCriticalMessage({ conversationId, decision, config, cwd, rootGoal,
     ? config.criticalContextTiers[1]
     : 88;
   const bgGuardLine =
-    `后台任务护栏：若仍有运行中的后台命令或子代理，未达高危档（<${highTier}%）时务必先等全部后台回调收齐结果后再交接（避免旧窗锁后丢结果、新窗同目录撞锁重跑）；若已 ≥${highTier}% 须立即逃生，先 manage_task(kill) 终止会与新窗写盘冲突的构建/测试任务再交接。`;
+    `后台任务护栏：若仍有运行中的后台命令或子代理，未达高危档（<${highTier}%）时务必先等全部后台回调收齐结果后再交接（避免旧窗锁后丢结果、新窗同目录撞锁重跑）；若已 ≥${highTier}% 须立即逃生，先 manage_task(kill) 终止会与新窗写盘冲突的构建/测试任务再交接。若本轮刚收到用户补充或插队指令，务必将其原文要求完整写入第 1/4/6 节。`;
   const selfContainedToolCall =
     `ServerName="session-handoff_handoff", ToolName="create_handoff_conversation", Arguments={"title":"简洁主题(无接力前缀)","sourceConversationId":"${conversationId}"${cwdArg},"triggerReason":"${decision.triggerKind === 'auto_critical' ? 'auto_critical' : 'ask'}","startMode":"continue 或已完结时 standby","summaryMarkdown":"6段结构（保留全部关键commit/Issue/mem ID与待选选项，不删关键参数）: ## 1. 目标与背景(原始目标+验收标准+当前阶段) / ## 2. 已完成成果与关键文件 / ## 3. 真实验证结果 / ## 4. 未完成事项与阻塞点(保留待选选项与差异) / ## 5. 关键约束与避坑 / ## 6. 新会话第一步动作"}`;
 
@@ -117,11 +124,16 @@ async function main() {
   const handed = config.handedOff?.[conversationId];
   if (handed?.newConversationId) {
     if (isMidTurnCheck) return emit();
-    const t = handed.title || handed.newConversationId;
+    const target = resolveLatestHandoffTarget(config, conversationId) || {
+      directConversationId: handed.newConversationId,
+      targetConversationId: handed.newConversationId,
+      title: handed.title || handed.newConversationId,
+    };
+    const t = target.title || target.targetConversationId;
     const badge = badgesEnabled
-      ? `> 🔒 **Session Handoff**：原对话已硬锁定，请前往 [${t}](conversation://${handed.newConversationId}) 继续。`
+      ? `> 🔒 **Session Handoff**：原对话已硬锁定；后续排队/补充指令将自动原样转交至 [${t}](conversation://${target.targetConversationId})。`
       : '';
-    return emit(buildLockedMessage(conversationId, handed), badge);
+    return emit(buildLockedMessage(conversationId, target), badge);
   }
 
   const state = readPendingState(conversationId);

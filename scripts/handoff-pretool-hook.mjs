@@ -1,4 +1,4 @@
-import { loadConfig } from '../lib/common.mjs';
+import { loadConfig, resolveLatestHandoffTarget } from '../lib/common.mjs';
 
 async function readStdinAsync() {
   const chunks = [];
@@ -38,12 +38,21 @@ function isStrictReopenArgs(args, conversationId) {
     String(args.reopenConversationId || '').trim() === conversationId;
 }
 
-function isAllowedWhileLocked(toolName, args, conversationId) {
+function isAllowedWhileLocked(toolName, args, conversationId, target) {
   const rawName = String(toolName || '').trim();
   const lower = rawName.toLowerCase();
   const bare = normalizeHandoffToolName(lower);
 
   if (READONLY_TOOLS.has(bare)) return true;
+  if (lower === 'enter_plan_mode') return true;
+  if (lower === 'send_message') {
+    const recipient = String(args?.Recipient || args?.recipient || '').trim();
+    if (!recipient) return false;
+    return (
+      (target?.targetConversationId && recipient === target.targetConversationId) ||
+      (target?.directConversationId && recipient === target.directConversationId)
+    );
+  }
   if (lower === 'manage_task') {
     const action = String(args?.Action || args?.action || '').trim().toLowerCase();
     return action === 'list' || action === 'status';
@@ -102,12 +111,15 @@ async function main() {
       ? input.toolCall.args
       : {};
 
-  if (isAllowedWhileLocked(toolName, toolArgs, conversationId)) return allow();
+  const target = resolveLatestHandoffTarget(config, conversationId);
+  const targetId = target?.targetConversationId || handed.newConversationId;
+  const title = target?.title || handed.title || targetId;
 
-  const title = handed.title || handed.newConversationId;
+  if (isAllowedWhileLocked(toolName, toolArgs, conversationId, target)) return allow();
+
   return deny(
-    `本会话已交接至 [${title}](conversation://${handed.newConversationId}) 并处于硬锁定状态，已拦截工具 ${toolName}。` +
-      `引导用户时必须原样复制目标链接 conversation://${handed.newConversationId}（严禁输出原会话 ID ${conversationId}）。` +
+    `本会话已交接至 [${title}](conversation://${targetId}) 并处于硬锁定状态，已拦截工具 ${toolName}。` +
+      `引导用户时必须原样复制目标链接 conversation://${targetId}（严禁输出原会话 ID ${conversationId}）；如需转交排队/补充用户指令，仅允许向 ${targetId} 调用 send_message（及必要时的 enter_plan_mode）。` +
       `如需在原对话继续，请用户明确要求解除锁定后仅调用 handoff_configure({ reopenConversationId: "${conversationId}" })。`
   );
 }

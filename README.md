@@ -4,7 +4,7 @@ Antigravity 2.0 阶段交接与自动接力插件（`PreInvocation` + `Stop` + �
 
 长会话达到阈值时，在任务收尾空闲后自动（或按需弹窗确认）将上下文按 6 段式结构归档到本地 Markdown，透传链级锚定目标与 Artifact 清单，并在同一项目下开启继承模型、分组与标签的新对话，同时对原对话施加硬锁与 `[已交接] ` 侧栏标记。
 
-## v2.4.2 核心能力
+## v2.4.3 核心能力
 
 - **默认自动接力（`handoffMode: "auto"`，可切 `"ask"` / `"off"`）+ 自包含单轮契约**：
   - `Stop` Hook 仅在 `NO_TOOL_CALL`、`fullyIdle === true` 且 `!continuationActive` 时触发；先扫描 `transcript.jsonl` 末尾 `64 KB`（覆盖末尾 5 行中文多行待拍板短语、近 3 行非代码问号与 `RequestFeedback`），命中则**零 token 延后**并累计 `deferredCount`；
@@ -16,7 +16,7 @@ Antigravity 2.0 阶段交接与自动接力插件（`PreInvocation` + `Stop` + �
   - 严格隔离主会话 `usedPct` 与 `mainStepCount`，自动跳过 `parentConversationId` 子代理会话；
   - `PreInvocation` 经 `scripts/handoff-preinv-fast.sh` 在首步与轮内每 5 步检查阶梯危险线（默认 `[80, 88, 93]%`），跳过 80% 无关轮内 Node 冷启动，防止单轮长自治任务冲爆上下文；仅在 `thresholdReached === true` 且达连续轮数上限时才显示保护上限徽章（消除新窗 0 步误报 `min_relay_interval_not_met`）。
 - **极速硬锁、防目标泛化与可选跨设备同步**：
-  - `PreToolUse` 通过 `locked/<convId>` 标记 + `scripts/handoff-pretool-fast.sh`（Windows `install.ps1` 自动将两处 `.sh` 闸门切换为 Node）；锁定会话仅放行纯只读工具（不含 `prune_handoffs`）与「仅含 `reopenConversationId`」的解锁调用；
+  - `PreToolUse` 通过 `locked/<convId>` 标记 + `scripts/handoff-pretool-fast.sh`（Windows `install.ps1` 自动将两处 `.sh` 闸门切换为 Node）；锁定会话仅放行纯只读工具（不含 `prune_handoffs`）、「仅含 `reopenConversationId`」的解锁调用、向当前接力链终点（及直接目标）的 `send_message` 与 Orchestrator 必经的 `enter_plan_mode`（`exit_plan_mode` 仍拒绝），交接前排队、交接后才递送的用户指令将自动原样无损转交至最新会话；
   - **连续自动轮数与 `resetChain`**：`maxAutoRelayRounds`（默认 `5`）仅统计连续 `continue` 轮次（`standby` 收口归零，新任务可传 `resetChain: true` 重置链）；撞上限时在软阈值优雅发起 1 次 `ask_question`（冷却防刷屏）；
   - **1 MB 尾部预筛 + `@[Quote]` 清洗 + 新约束优先**：预筛提取 `originRequest` 与近期修正指令（兼容 `<ADDITIONAL_METADATA>` 引用文本提取）；`pinnedConstraints` 扩容至 16 条且本轮新红线优先；分级质量闸门首轮拦截空洞总结 1 次（重试或 `auto_critical` 放行）；
   - **并行副作用与内部 `scratch` 排除**：本地锁盘后并行执行元数据继承、原窗标记与可选 `cloudSync`（默认关闭，仅从 `0600` `tokenFile` 读凭证，严格隔离 `personal`/`work` 域并跳过 Antigravity 内部 `scratch` 目录）；
@@ -105,7 +105,7 @@ cd antigravity-session-handoff
 | `minRelayIntervalSteps` | `3` | 接力后再次自动接力的最小主步数间隔（仅防退化乒乓） |
 | `defaultModel` | `"inherit"` | 默认继承原会话模型（支持 Orchestrator 编排器模型识别；无效时平滑回退 `"pro"`） |
 | `inheritAnnotations` | `true` | 继承 `conversationGroupId`、`tags`、`pinned`、`starred` |
-| `autoArchiveSource` | `true` | 交接后自动归档原对话（解锁时自动取消归档并恢复标题与标签） |
+| `autoArchiveSource` | `true` | 原窗连续 3 次处于 `RUN_STATE_IDLE` 后再延迟归档原对话（不打断运行中交接回合；解锁时自动取消待归档并恢复标题与标签） |
 | `autoStandbyOnSoftStop` | `false` | 软阈值（55%–79%）收口默认跳过空转 `standby` 建窗（跨 80% 危险线、`ask` 模式或手动交接正常触发） |
 
 ## 数据目录与测试
@@ -121,8 +121,9 @@ cd antigravity-session-handoff
 
 [MIT](./LICENSE)
 
-## Changelog (v2.4.2)
+## Changelog (v2.4.3)
 
+- **v2.4.3**：`create_handoff_conversation` 取消同步 `archived: true`（杜绝 Antigravity 在原窗运行中直接取消交接回合导致丢链接与弃置排队消息），改为仅同步打 `[已交接] ` 与 `handed-off` 标签并后台轮询直至原窗连续 3 次 `RUN_STATE_IDLE` 后再归档（`reopenConversationId` 立即取消待归档定时器）；新增 `resolveLatestHandoffTarget` 沿 `handedOff` 链追踪终点（防环）；`PreToolUse` 锁定白名单放行向终点/直接目标的 `send_message` 与 Orchestrator 必经的 `enter_plan_mode`（`exit_plan_mode` 仍拒绝），`<session-handoff-locked>` 指导模型将排队/补充用户指令原样无损转交至接力链最新会话。
 - **v2.4.2**：直读 Antigravity 原生 `conversations/<id>.db` 的 `USER_INPUT` / `gen_metadata` protobuf `plannerConfig` 精确识别 Orchestrator 编排器配置（`planExecuteConfig.executionModel` 与 `M537`/`M667`/`M681`），交接优先继承 `gemini-pro-orchestrator-neon` / `gemini-pro-orchestrator` / `gemini-pro-orchestrator-argon`（不再因动态路由子步误降级为静态单模型，切回静态模型时尊重最新 `USER_INPUT`），并在 `chains.json` 持久化 `resolvedModel` 与 `projectId` 跨轮透传；`create_handoff_conversation` 将 `sourceConversationId` 纳入必填并在服务端 fail-closed（`MISSING_SOURCE_CONVERSATION_ID`）且在 Hook 参数前置，彻底杜绝遗漏 ID 导致掉到 `outside-of-project`；修复 `loadNodeSqlite()` 并发首调竞态。
 - **v2.4.1**：`standby` 首屏瘦身为 6–10 行极简卡片（一句话现状 + 完整保留待选选项 + 归档链接）；默认 `autoStandbyOnSoftStop: false`（55%–79% 软阈值收口免开空窗）与 `autoArchiveSource: true`（单次归档+标记，解锁自动恢复）；无损清洗与语义去重 `pinnedConstraints`；防普通粗体状态列表误命中选项；`PreInvocation` 全分支补齐后台任务护栏与自包含参数；`handoff_configure` 同步瘦身。
 - **v2.4.0**：`maxAutoRelayRounds` 默认由 `5` 提至 `12`，且 `consecutiveAutoRounds` 仅累计自动 `continue` 轮次（`standby` / `manual` / `ask` 人工介入自动归零，彻底消除 `(6/5)`）；松绑 `standby` 接收卡片硬配额，要求按实际数量无损保留全部关键 commit/Issue/mem ID、待选选项（编号/差异/参数/推荐标识）与未覆盖边界；仅 `standby` 启用来源末尾选项/提示段定向尾部摘录（≤ 800 字、尾保真脱敏，不污染 `continue`）；弹性摘要字数引导（一般 800–2500 字，不注水不删选项）；`recentUserDirectives` 放宽至 `4 × 260`，约束透传调为 `Stop: 12 / PreInvocation: 6 (≤120字)`。

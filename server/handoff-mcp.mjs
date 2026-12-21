@@ -55,6 +55,108 @@ export { formatRelayTitle, stripRelayPrefix };
 const STOP_DIRECTIVE =
   'HANDOFF_COMPLETE：原对话已锁定。立即停止本轮——不得再调用任何工具、不得继续执行原任务（不改文件/不提交/不跑命令/不再次交接）；仅用 1-2 句向用户给出新会话链接后结束回复。';
 
+const pendingArchiveTasks = new Map();
+
+function cancelDeferredSourceArchive(conversationId) {
+  const convId = String(conversationId || '').trim();
+  if (!convId) return;
+  const entry = pendingArchiveTasks.get(convId);
+  if (!entry) return;
+  entry.cancelled = true;
+  if (entry.timer) clearTimeout(entry.timer);
+  pendingArchiveTasks.delete(convId);
+}
+
+/**
+ * 延迟归档原会话：等待原会话连续 N 次处于 RUN_STATE_IDLE 后再归档，
+ * 避免 create_handoff_conversation 同步 archived=true 取消运行中回合与排队消息转交。
+ */
+function scheduleDeferredSourceArchive(sourceConversationId, env = process.env) {
+  const convId = String(sourceConversationId || '').trim();
+  if (!convId) return false;
+  cancelDeferredSourceArchive(convId);
+
+  const pollMs = Math.max(10, Number(env.SESSION_HANDOFF_ARCHIVE_POLL_MS || 3000) || 3000);
+  const idleRequired = Math.max(
+    1,
+    Number(env.SESSION_HANDOFF_ARCHIVE_IDLE_CONSECUTIVE || 3) || 3
+  );
+  const maxAttempts = Math.max(
+    idleRequired,
+    Number(env.SESSION_HANDOFF_ARCHIVE_MAX_ATTEMPTS || 30) || 30
+  );
+
+  const state = { timer: null, cancelled: false, consecutiveIdle: 0, attempts: 0 };
+  pendingArchiveTasks.set(convId, state);
+
+  const cleanup = () => {
+    if (pendingArchiveTasks.get(convId) === state) {
+      pendingArchiveTasks.delete(convId);
+    }
+  };
+
+  const scheduleNext = () => {
+    if (state.cancelled || state.attempts >= maxAttempts) {
+      cleanup();
+      return;
+    }
+    const timer = setTimeout(() => {
+      void tick();
+    }, pollMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    state.timer = timer;
+  };
+
+  const tick = async () => {
+    if (state.cancelled) {
+      cleanup();
+      return;
+    }
+    state.attempts += 1;
+    try {
+      const cfg = loadConfig(env);
+      if (!cfg.handedOff?.[convId]?.newConversationId) {
+        cleanup();
+        return;
+      }
+      const conv = await callConversationService('GetConversation', { conversationId: convId });
+      if (state.cancelled) {
+        cleanup();
+        return;
+      }
+      if (conv?.annotations?.archived === true) {
+        cleanup();
+        return;
+      }
+      if (conv?.state?.runState === 'RUN_STATE_IDLE') {
+        state.consecutiveIdle += 1;
+      } else {
+        state.consecutiveIdle = 0;
+      }
+      if (state.consecutiveIdle >= idleRequired) {
+        const latestCfg = loadConfig(env);
+        if (!latestCfg.handedOff?.[convId]?.newConversationId || state.cancelled) {
+          cleanup();
+          return;
+        }
+        await callConversationService('UpdateConversation', {
+          conversationId: convId,
+          annotations: { archived: true },
+        });
+        cleanup();
+        return;
+      }
+    } catch {
+      // 瞬时错误按非空闲处理，保留重试机会直至 maxAttempts
+      state.consecutiveIdle = 0;
+    }
+    scheduleNext();
+  };
+
+  scheduleNext();
+  return true;
+}
+
 function normalizeLsHost(addr) {
   return String(addr || '')
     .trim()
@@ -972,12 +1074,10 @@ async function createHandoffLocked({
     }
   }
 
-  let srcUpdateTask = Promise.resolve({ archived: false, titleMarked: false, archiveError: null });
+  let srcUpdateTask = Promise.resolve({ titleMarked: false });
   if (sourceConversationId) {
+    // 严禁在 create_handoff_conversation 内同步设置 archived=true（会导致 Antigravity 取消当前运行中回合）
     const srcUpdate = {};
-    if (shouldArchiveSource) {
-      srcUpdate.archived = true;
-    }
     if (effConfig.markSourceTitle !== false) {
       const cleanSrcTitle = stripHandedOffPrefix(sourceTitle);
       if (cleanSrcTitle && !sourceTitle.startsWith(HANDED_OFF_TITLE_PREFIX)) {
@@ -995,16 +1095,17 @@ async function createHandoffLocked({
         annotations: srcUpdate,
       })
         .then(() => ({
-          archived: Boolean(srcUpdate.archived),
           titleMarked: Boolean(srcUpdate.title || srcUpdate.tags),
-          archiveError: null,
         }))
-        .catch((err) => ({
-          archived: false,
+        .catch(() => ({
           titleMarked: false,
-          archiveError: shouldArchiveSource ? (err instanceof Error ? err.message : String(err)) : null,
         }));
     }
+  }
+
+  let sourceArchiveScheduled = false;
+  if (sourceConversationId && shouldArchiveSource && sourceLocked) {
+    sourceArchiveScheduled = scheduleDeferredSourceArchive(sourceConversationId);
   }
 
   const cloudTask =
@@ -1035,10 +1136,10 @@ async function createHandoffLocked({
   const annotationsInherited = inheritSettled.status === 'fulfilled' ? inheritSettled.value : [];
   const srcOutcome = srcSettled.status === 'fulfilled'
     ? srcSettled.value
-    : { archived: false, titleMarked: false, archiveError: null };
-  const sourceArchived = srcOutcome.archived;
+    : { titleMarked: false };
+  const sourceArchived = false;
   const sourceTitleMarked = srcOutcome.titleMarked;
-  const archiveSourceError = srcOutcome.archiveError;
+  const archiveSourceError = null;
   const cloudSyncResult = cloudSettled.status === 'fulfilled'
     ? cloudSettled.value
     : {
@@ -1078,6 +1179,7 @@ async function createHandoffLocked({
     environmentId: environmentId || null,
     archivePath,
     sourceArchived,
+    sourceArchiveScheduled,
     sourceLocked,
     ...(effResolved.matchedKey ? { matchedProjectOverrideKey: effResolved.matchedKey } : {}),
     ...(sourceTitleMarked ? { sourceTitleMarked } : {}),
@@ -1312,6 +1414,7 @@ async function handleToolCall(name, rawArgs) {
 
     const reopenId = String(args.reopenConversationId || '').trim();
     if (reopenId) {
+      cancelDeferredSourceArchive(reopenId);
       patch.handedOff = { [reopenId]: null };
       // 解锁防回锁：若未显式同时指定 snooze，自动附加短暂静默缓冲避免 Stop 同轮立刻再次锁死
       if (snoozeConvId !== reopenId) {

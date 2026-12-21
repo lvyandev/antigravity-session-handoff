@@ -46,6 +46,7 @@ import {
   redactSensitiveText,
   resolveCloudSyncTarget,
   resolveEffectiveConfig,
+  resolveLatestHandoffTarget,
   resolveLockedMarkerPath,
   resolveModelCandidates,
   resolveRelayLineage,
@@ -903,7 +904,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.4.2');
+        assert.equal(responses[0].result.serverInfo.version, '2.4.3');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
@@ -924,7 +925,8 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.equal(created.resolvedModel, 'gemini-4-helium');
         assert.equal(created.modelFallbackUsed, true);
         assert.equal(created.sourceLocked, true);
-        assert.equal(created.sourceArchived, true);
+        assert.equal(created.sourceArchived, false);
+        assert.equal(created.sourceArchiveScheduled, true);
         assert.equal(created.sourceTitleMarked, true);
         assert.equal(created.artifacts.length, 1);
         assert.deepEqual(created.annotationsInherited.sort(), ['conversationGroupId', 'pinned', 'starred']);
@@ -933,15 +935,15 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.ok(created.gitSnapshot.changedFiles.some((f) => f.includes('b.txt')));
         assert.ok(created.gitSnapshot.recentCommits.some((c) => c.includes('init')));
 
-        // Verify source conversation was archived AND marked [已交接] + handed-off on handoff (and later restored by reopen #13)
+        // Verify source conversation was marked [已交接] + handed-off WITHOUT synchronous archived=true
         const markCall = mockLs.calls.find(
           (c) =>
             c.method === 'UpdateConversation' &&
             c.body.conversationId === 'src-1' &&
             c.body.annotations?.title === '[已交接] Original Task' &&
-            c.body.annotations?.archived === true
+            c.body.annotations?.archived === undefined
         );
-        assert.ok(markCall, 'expected UpdateConversation archiving and marking source title with [已交接]');
+        assert.ok(markCall, 'expected synchronous UpdateConversation marking source title WITHOUT archived=true');
         assert.ok(markCall.body.annotations.tags.includes('handed-off'));
 
         // Verify Phase 2 prompt has slim standby card wording, R1 anchored section, artifact list & no orphan archive files
@@ -1010,7 +1012,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.ok(reopened.snoozedEntry?.untilLlmStep > 30);
         assert.equal(loadConfig(env).handedOff['src-1'], undefined);
         assert.equal(mockLs.convs.get('src-1').annotations.title, 'Original Task');
-        assert.equal(mockLs.convs.get('src-1').annotations.archived, false);
+        assert.equal(Boolean(mockLs.convs.get('src-1').annotations.archived), false);
         assert.ok(!mockLs.convs.get('src-1').annotations.tags.includes('handed-off'));
       });
     } finally {
@@ -1122,7 +1124,7 @@ describe('v2.2 transcript grounding, rootGoal truncation, quality gate, projectO
           'src-lock': { newConversationId: 'new-target', title: '接力#1：Next', at: new Date().toISOString() },
         },
       }, env);
-      const denyOut = runHook(PRETOOL_HOOK, { conversationId: 'src-lock', toolCall: { name: 'enter_plan_mode', args: {} } }, env);
+      const denyOut = runHook(PRETOOL_HOOK, { conversationId: 'src-lock', toolCall: { name: 'edit_file', args: {} } }, env);
       assert.equal(denyOut.decision, 'deny');
       assert.match(denyOut.reason, /conversation:\/\/new-target/);
       assert.match(denyOut.reason, /严禁输出原会话 ID src-lock/);
@@ -2123,6 +2125,189 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
         assert.equal(st.configuredModel.isOrchestrator, true);
         assert.equal(st.resolvedModelPreview[0], 'gemini-pro-orchestrator-neon');
         assert.equal(st.resolvedModelPreview[1], 'MODEL_PLACEHOLDER_M537');
+      });
+    } finally {
+      await mockLs.close();
+    }
+  });
+
+  it('v2.4.3 defers archive until stable idle, cancels on reopen, resolves chain target, and allows locked send_message forwarding', async () => {
+    const startLiveMcp = (mcpEnv) => {
+      const child = spawn(process.execPath, ['--no-warnings', MCP_SERVER], {
+        env: { ...process.env, ...mcpEnv },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let buf = '';
+      const pending = new Map();
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          const resolver = pending.get(msg.id);
+          if (resolver) {
+            pending.delete(msg.id);
+            resolver(msg);
+          }
+        }
+      });
+      let seq = 1;
+      return {
+        call: (method, params) =>
+          new Promise((resolve, reject) => {
+            const id = seq++;
+            pending.set(id, resolve);
+            child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`, (err) => {
+              if (err) {
+                pending.delete(id);
+                reject(err);
+              }
+            });
+          }),
+        close: () =>
+          new Promise((resolve) => {
+            child.once('exit', resolve);
+            child.stdin.end();
+          }),
+      };
+    };
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    const mockLs = await startMockLs();
+    try {
+      await withTempEnv(async ({ env }) => {
+        const mcpEnv = {
+          ...env,
+          ANTIGRAVITY_CONVERSATION_ID: '',
+          ANTIGRAVITY_LS_ADDRESS: mockLs.address,
+          ANTIGRAVITY_CSRF_TOKEN: mockLs.csrfToken,
+          SESSION_HANDOFF_ARCHIVE_POLL_MS: '20',
+          SESSION_HANDOFF_ARCHIVE_IDLE_CONSECUTIVE: '2',
+          SESSION_HANDOFF_ARCHIVE_MAX_ATTEMPTS: '40',
+        };
+        mockLs.convs.set('src-run', {
+          id: 'src-run',
+          metadata: { projectId: 'proj-q', environmentId: '', tags: [] },
+          annotations: { title: 'Running Task' },
+          state: { runState: 'RUN_STATE_RUNNING' },
+        });
+        mockLs.convs.set('src-reopen', {
+          id: 'src-reopen',
+          metadata: { projectId: 'proj-q', environmentId: '', tags: [] },
+          annotations: { title: 'Reopen Task' },
+          state: { runState: 'RUN_STATE_IDLE' },
+        });
+
+        const mcp = startLiveMcp(mcpEnv);
+        try {
+          await mcp.call('initialize', { protocolVersion: '2025-03-26' });
+
+          // 1. Hand off running session -> never archives synchronously, stays unarchived while RUNNING
+          const r1 = await mcp.call('tools/call', {
+            name: 'create_handoff_conversation',
+            arguments: {
+              title: 'Deferred Archive Test',
+              sourceConversationId: 'src-run',
+              startMode: 'continue',
+              summaryMarkdown: makeSummary(),
+            },
+          });
+          assert.equal(r1.result.isError, false);
+          const created1 = JSON.parse(r1.result.content[0].text);
+          assert.equal(created1.sourceArchived, false);
+          assert.equal(created1.sourceArchiveScheduled, true);
+          await sleep(100);
+          assert.equal(Boolean(mockLs.convs.get('src-run').annotations.archived), false);
+
+          // Flip to IDLE -> deferred archiver archives after 2 consecutive idle polls
+          mockLs.convs.get('src-run').state.runState = 'RUN_STATE_IDLE';
+          for (let i = 0; i < 15 && mockLs.convs.get('src-run').annotations.archived !== true; i++) {
+            await sleep(25);
+          }
+          assert.equal(mockLs.convs.get('src-run').annotations.archived, true);
+
+          // 2. Reopen cancels pending deferred archive timer
+          const r2 = await mcp.call('tools/call', {
+            name: 'create_handoff_conversation',
+            arguments: {
+              title: 'Cancel Archive Test',
+              sourceConversationId: 'src-reopen',
+              startMode: 'continue',
+              summaryMarkdown: makeSummary(),
+            },
+          });
+          assert.equal(r2.result.isError, false);
+          await mcp.call('tools/call', {
+            name: 'handoff_configure',
+            arguments: { reopenConversationId: 'src-reopen' },
+          });
+          await sleep(120);
+          assert.equal(Boolean(mockLs.convs.get('src-reopen').annotations.archived), false);
+        } finally {
+          await mcp.close();
+        }
+
+        // 3. resolveLatestHandoffTarget follows A -> B -> C and guards cycles
+        const chainCfg = {
+          handedOff: {
+            A: { newConversationId: 'B', title: 'Round 1' },
+            B: { newConversationId: 'C', title: 'Round 2' },
+            X: { newConversationId: 'Y', title: 'Cycle 1' },
+            Y: { newConversationId: 'X', title: 'Cycle 2' },
+          },
+        };
+        const resolved = resolveLatestHandoffTarget(chainCfg, 'A');
+        assert.equal(resolved.directConversationId, 'B');
+        assert.equal(resolved.targetConversationId, 'C');
+        assert.equal(resolved.title, 'Round 2');
+        assert.equal(resolved.hops, 2);
+        const cyclic = resolveLatestHandoffTarget(chainCfg, 'X');
+        assert.equal(cyclic.targetConversationId, 'Y');
+
+        // 4. PreToolUse allowlist on locked A: send_message to C/B & enter_plan_mode allowed; others denied
+        saveConfig({ handedOff: chainCfg.handedOff, hardLockOnHandoff: true }, env);
+        assert.deepEqual(
+          runHook(PRETOOL_HOOK, { conversationId: 'A', toolCall: { name: 'send_message', args: { Recipient: 'C', Message: 'queued' } } }, env),
+          {}
+        );
+        assert.deepEqual(
+          runHook(PRETOOL_HOOK, { conversationId: 'A', toolCall: { name: 'send_message', args: { Recipient: 'B', Message: 'direct' } } }, env),
+          {}
+        );
+        assert.deepEqual(
+          runHook(PRETOOL_HOOK, { conversationId: 'A', toolCall: { name: 'enter_plan_mode', args: { reason: 'review' } } }, env),
+          {}
+        );
+        assert.equal(
+          runHook(PRETOOL_HOOK, { conversationId: 'A', toolCall: { name: 'send_message', args: { Recipient: 'unrelated-id', Message: 'no' } } }, env).decision,
+          'deny'
+        );
+        assert.equal(
+          runHook(PRETOOL_HOOK, { conversationId: 'A', toolCall: { name: 'exit_plan_mode', args: { plan: 'no' } } }, env).decision,
+          'deny'
+        );
+        assert.equal(
+          runHook(PRETOOL_HOOK, { conversationId: 'A', toolCall: { name: 'edit_file', args: { Path: '/tmp/a' } } }, env).decision,
+          'deny'
+        );
+        assert.equal(
+          runHook(PRETOOL_HOOK, { conversationId: 'A', toolCall: { name: 'run_command', args: { CommandLine: 'ls' } } }, env).decision,
+          'deny'
+        );
+
+        // 5. PreInvocation locked message points to terminal C and instructs verbatim send_message forwarding
+        const preLocked = runHook(PRE_HOOK, { conversationId: 'A', invocationNum: 0 }, env);
+        const sysMsg = preLocked.injectSteps[0].systemMessage.systemMessage;
+        const badge = preLocked.injectSteps[0].systemMessage.metadata.user_markdown;
+        assert.match(sysMsg, /conversation:\/\/C/);
+        assert.match(sysMsg, /Recipient: "C"/);
+        assert.match(sysMsg, /send_message/);
+        assert.match(sysMsg, /enter_plan_mode/);
+        assert.match(sysMsg, /@\[Quote\]/);
+        assert.match(badge, /conversation:\/\/C/);
       });
     } finally {
       await mockLs.close();
