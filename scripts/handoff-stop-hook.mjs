@@ -7,6 +7,7 @@ import {
   readPendingState,
   resolveEffectiveConfig,
   resolveRelayLineage,
+  truncateSmartMarkdown,
   writePendingState,
 } from '../lib/common.mjs';
 
@@ -26,9 +27,15 @@ function continueWith(reason) {
   process.stdout.write(JSON.stringify({ decision: 'continue', reason }));
 }
 
-function formatGoalAnchorBlock({ rootGoal, pinnedConstraints, recentUserDirectives }) {
+function formatGoalAnchorBlock({ anchorTitle, roleCharter, rootGoal, pinnedConstraints, recentUserDirectives }) {
   const lines = [];
-  if (rootGoal) {
+  if (anchorTitle) {
+    lines.push(`固定身份标题（交接后自动保留，title 仅填本阶段简短进展即可）：${anchorTitle}`);
+  }
+  if (roleCharter) {
+    lines.push(`永久角色宪章（服务端已锁定完整原文跨轮透传，第 5 节仍须保留核心角色与通道红线）：${truncateSmartMarkdown(roleCharter, 360)}`);
+  }
+  if (rootGoal && (!roleCharter || !roleCharter.includes(rootGoal.slice(0, 60)))) {
     lines.push(`已锚定原始目标（严禁用本轮局部子任务覆盖）：${rootGoal}`);
   }
   if (Array.isArray(pinnedConstraints) && pinnedConstraints.length > 0) {
@@ -43,10 +50,10 @@ function formatGoalAnchorBlock({ rootGoal, pinnedConstraints, recentUserDirectiv
   return lines;
 }
 
-function buildAutoStopReason({ conversationId, decision, cwd, artifactDirectoryPath, rootGoal, pinnedConstraints, recentUserDirectives }) {
+function buildAutoStopReason({ conversationId, decision, cwd, artifactDirectoryPath, anchorTitle, roleCharter, rootGoal, pinnedConstraints, recentUserDirectives }) {
   const cwdArg = cwd ? `, "cwd": "${cwd}"` : '';
   const artArg = artifactDirectoryPath ? `, "artifactDirectoryPath": "${artifactDirectoryPath}"` : '';
-  const anchorLines = formatGoalAnchorBlock({ rootGoal, pinnedConstraints, recentUserDirectives });
+  const anchorLines = formatGoalAnchorBlock({ anchorTitle, roleCharter, rootGoal, pinnedConstraints, recentUserDirectives });
   return [
     '<session-handoff-auto>',
     `本轮已收尾且空闲，已触发自动阶段交接（${decision.metricShort}；${decision.reasons.join('；')}）。`,
@@ -64,7 +71,7 @@ function buildAutoStopReason({ conversationId, decision, cwd, artifactDirectoryP
   ].join('\n');
 }
 
-function buildAskStopReason({ conversationId, decision, config, cwd, artifactDirectoryPath, rootGoal, pinnedConstraints, recentUserDirectives }) {
+function buildAskStopReason({ conversationId, decision, config, cwd, artifactDirectoryPath, anchorTitle, roleCharter, rootGoal, pinnedConstraints, recentUserDirectives }) {
   const opt1 = '(Recommended) 整理交接并开启同项目新对话';
   const opt2 = `忽略本次（上下文再涨 +${config.contextEscalationPct}% 或 +${config.cooldownSteps} 步后再提醒）`;
   const opt3 = '本会话不再提醒（做完后我再手动喊交接）';
@@ -73,7 +80,7 @@ function buildAskStopReason({ conversationId, decision, config, cwd, artifactDir
     : '';
   const cwdArg = cwd ? `, "cwd": "${cwd}"` : '';
   const artArg = artifactDirectoryPath ? `, "artifactDirectoryPath": "${artifactDirectoryPath}"` : '';
-  const anchorLines = formatGoalAnchorBlock({ rootGoal, pinnedConstraints, recentUserDirectives });
+  const anchorLines = formatGoalAnchorBlock({ anchorTitle, roleCharter, rootGoal, pinnedConstraints, recentUserDirectives });
   return [
     '<session-handoff-alert>',
     `本轮已收尾且空闲，触发阶段交接提醒${blockNote}（${decision.metricShort}；${decision.reasons.join('；')}）。`,
@@ -244,6 +251,8 @@ async function main() {
     config: effCfg,
     cwd,
     artifactDirectoryPath,
+    anchorTitle: lineage.anchorTitle,
+    roleCharter: lineage.roleCharter,
     rootGoal,
     pinnedConstraints: lineage.pinnedConstraints,
     recentUserDirectives: curGoalCtx.recentUserDirectives,

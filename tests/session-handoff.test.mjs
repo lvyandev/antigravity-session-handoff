@@ -28,6 +28,7 @@ import {
   evaluateHandoffDecision,
   evaluateSummaryQuality,
   extractActiveWorktreeDirs,
+  extractAnchorTitleFromTitle,
   extractLastAssistantOptionsTailFromTranscript,
   extractPinnedConstraintsFromSummary,
   extractRootGoalFromSummary,
@@ -36,6 +37,7 @@ import {
   getConversationMetrics,
   loadChains,
   loadConfig,
+  looksLikeRoleCharter,
   mergePinnedConstraints,
   normalizeConfig,
   pruneHandoffArchives,
@@ -904,7 +906,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.4.3');
+        assert.equal(responses[0].result.serverInfo.version, '2.4.4');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
@@ -916,7 +918,8 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.equal(responses[3].result.isError, true);
 
         const created = JSON.parse(responses[4].result.content[0].text);
-        assert.equal(created.title, '接力#1：Phase 2');
+        assert.equal(created.title, 'Original Task · 接力#1：Phase 2');
+        assert.equal(created.anchorTitle, 'Original Task');
         assert.equal(created.relayRound, 1);
         assert.equal(created.rootConversationId, 'src-1');
         assert.equal(created.startMode, 'standby');
@@ -950,7 +953,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         const createCall = mockLs.calls.find(
           (c) =>
             c.method === 'CreateConversation' &&
-            c.body.title === '接力#1：Phase 2' &&
+            c.body.title === 'Original Task · 接力#1：Phase 2' &&
             c.body.model === 'gemini-4-helium'
         );
         assert.ok(createCall, 'expected fallback CreateConversation call for Phase 2');
@@ -988,7 +991,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         assert.equal(r2.rootConversationId, 'src-1');
         assert.ok(r2.pinnedConstraints.includes('Issue #1414 必须补测试'));
         assert.ok(r2.pinnedConstraints.some((c) => c.includes('不要把子代理步数')));
-        const r2Call = mockLs.calls.find((c) => c.method === 'CreateConversation' && c.body.title === '接力#2：Phase 3');
+        const r2Call = mockLs.calls.find((c) => c.method === 'CreateConversation' && c.body.title === 'Original Task · 接力#2：Phase 3');
         assert.match(r2Call.body.prompt[0].text, /链级锚定目标/);
         assert.match(r2Call.body.prompt[0].text, /Issue #1414 必须补测试/);
         assert.match(r2Call.body.prompt[0].text, /上一轮归档/);
@@ -2308,6 +2311,234 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
         assert.match(sysMsg, /enter_plan_mode/);
         assert.match(sysMsg, /@\[Quote\]/);
         assert.match(badge, /conversation:\/\/C/);
+      });
+    } finally {
+      await mockLs.close();
+    }
+  });
+
+  it('v2.4.4 preserves pinned anchorTitle & lossless multiline roleCharter across multi-round relays, survives resetChain, and unpins on deferred archive', async () => {
+    const startLiveMcp = (mcpEnv) => {
+      const child = spawn(process.execPath, ['--no-warnings', MCP_SERVER], {
+        env: { ...process.env, ...mcpEnv },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let buf = '';
+      const pending = new Map();
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          const resolver = pending.get(msg.id);
+          if (resolver) {
+            pending.delete(msg.id);
+            resolver(msg);
+          }
+        }
+      });
+      let seq = 1;
+      return {
+        call: (method, params) =>
+          new Promise((resolve, reject) => {
+            const id = seq++;
+            pending.set(id, resolve);
+            child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`, (err) => {
+              if (err) {
+                pending.delete(id);
+                reject(err);
+              }
+            });
+          }),
+        close: () =>
+          new Promise((resolve) => {
+            child.once('exit', resolve);
+            child.stdin.end();
+          }),
+      };
+    };
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    const mockLs = await startMockLs();
+    try {
+      await withTempEnv(async ({ dir, env }) => {
+        const charter = [
+          '你是三账号测试联队的专属单通道对话，严格锁定角色：Alpha（主控队长，负责带队抗怪、Boss 攻坚与组队邀请，协同环境 A 的全部自动化流程）。',
+          '硬约束：',
+          '1. 本对话所有写操作（submit_plan / pause_takeover / resume_takeover / force_return_town 等）只能传 `channel="alpha"`，严禁跨通道修改其他两个账号。',
+          '2. 查看队友状态只能用只读 `squad_status()`；除非用户在联队总控台切换阶段，禁止私自调用 `squad_command` 改动全局阶段或越权修改配置。',
+          '3. 联队进入 `party_carry` / `squad_farming` 后，后台调度器会自动组队并切入原生 `PartyFollow(focus_leader)` 合作打宝，切勿强开单人模式导致脱队乱跑。',
+          '4. 请只用一行中文回复确认已绑定通道 `alpha` 待命，不要调用任何工具。',
+        ].join('\n');
+        assert.ok(charter.length > 380, 'charter fixture must exceed old 360-char cap');
+        assert.equal(looksLikeRoleCharter(charter), true);
+        assert.equal(extractAnchorTitleFromTitle('⚔️ Alpha 队长 (alpha) · 接力#2：阶段任务'), '⚔️ Alpha 队长 (alpha)');
+        assert.equal(extractAnchorTitleFromTitle('[已交接] ⚔️ Alpha 队长 (alpha) · 接力#3：复测'), '⚔️ Alpha 队长 (alpha)');
+
+        // Write root transcript for pinned pin-001 and unpinned role-002
+        const writeRootTranscript = (convId, text) => {
+          const logDir = join(dir, 'gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs');
+          mkdirSync(logDir, { recursive: true });
+          const fp = join(logDir, 'transcript.jsonl');
+          writeFileSync(
+            fp,
+            `${JSON.stringify({
+              source: 'USER_EXPLICIT',
+              type: 'USER_INPUT',
+              content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>`,
+            })}\n`,
+            'utf8'
+          );
+          return fp;
+        };
+        const trPin = writeRootTranscript('pin-001', charter);
+        writeRootTranscript('role-002', charter);
+
+        // Ensure first user msg is NOT duplicated into recentUserDirectives
+        const gCtx = extractUserGoalContextFromTranscript(trPin, 'pin-001', env);
+        assert.equal(gCtx.originRequestFull.includes('PartyFollow(focus_leader)'), true);
+        assert.equal(gCtx.recentUserDirectives.length, 0);
+
+        mockLs.convs.set('pin-001', {
+          id: 'pin-001',
+          metadata: { projectId: 'proj-squad', environmentId: '', tags: ['squad-agent', 'alpha'] },
+          annotations: { title: '⚔️ Alpha 队长 (alpha)', pinned: true },
+          state: { runState: 'RUN_STATE_IDLE' },
+        });
+        mockLs.convs.set('role-002', {
+          id: 'role-002',
+          metadata: { projectId: 'proj-squad', environmentId: '', tags: [] },
+          annotations: { title: '普通标题但含宪章', pinned: false },
+          state: { runState: 'RUN_STATE_IDLE' },
+        });
+        mockLs.convs.set('normal-003', {
+          id: 'normal-003',
+          metadata: { projectId: 'proj-squad', environmentId: '', tags: [] },
+          annotations: { title: 'Regular Task', pinned: false },
+          state: { runState: 'RUN_STATE_IDLE' },
+        });
+
+        const mcpEnv = {
+          ...env,
+          ANTIGRAVITY_CONVERSATION_ID: '',
+          ANTIGRAVITY_LS_ADDRESS: mockLs.address,
+          ANTIGRAVITY_CSRF_TOKEN: mockLs.csrfToken,
+          SESSION_HANDOFF_ARCHIVE_POLL_MS: '20',
+          SESSION_HANDOFF_ARCHIVE_IDLE_CONSECUTIVE: '2',
+          SESSION_HANDOFF_ARCHIVE_MAX_ATTEMPTS: '40',
+        };
+        const mcp = startLiveMcp(mcpEnv);
+        try {
+          await mcp.call('initialize', { protocolVersion: '2025-03-26' });
+
+          // 0. Round #0 handoff_status exposes anchorTitle & full roleCharterPreview
+          const st0 = JSON.parse((await mcp.call('tools/call', {
+            name: 'handoff_status',
+            arguments: { conversationId: 'pin-001' },
+          })).result.content[0].text);
+          assert.equal(st0.anchorTitle, '⚔️ Alpha 队长 (alpha)');
+          assert.equal(st0.hasRoleCharter, true);
+          assert.match(st0.roleCharterPreview, /PartyFollow\(focus_leader\)/);
+
+          // 1. Round #1 from pinned pin-001
+          const r1 = JSON.parse((await mcp.call('tools/call', {
+            name: 'create_handoff_conversation',
+            arguments: {
+              title: '邮寄核验与驯骏',
+              sourceConversationId: 'pin-001',
+              startMode: 'continue',
+              summaryMarkdown: makeSummary(),
+            },
+          })).result.content[0].text);
+          assert.equal(r1.title, '⚔️ Alpha 队长 (alpha) · 接力#1：邮寄核验与驯骏');
+          assert.equal(r1.anchorTitle, '⚔️ Alpha 队长 (alpha)');
+          assert.equal(r1.hasRoleCharter, true);
+          const create1 = mockLs.calls.find((c) => c.method === 'CreateConversation' && c.body.title === r1.title);
+          assert.match(create1.body.prompt[0].text, /## 固定身份与代理宪章/);
+          assert.match(create1.body.prompt[0].text, /PartyFollow\(focus_leader\)/);
+          const chains1 = loadChains(env);
+          assert.equal(chains1[r1.conversationId].anchorTitle, '⚔️ Alpha 队长 (alpha)');
+          assert.equal(chains1[r1.conversationId].pinned, true);
+          assert.match(chains1[r1.conversationId].roleCharter, /PartyFollow\(focus_leader\)/);
+
+          // Wait for deferred idle archive -> must set archived: true AND pinned: false on pin-001
+          for (let i = 0; i < 15 && mockLs.convs.get('pin-001').annotations.archived !== true; i++) {
+            await sleep(25);
+          }
+          assert.equal(mockLs.convs.get('pin-001').annotations.archived, true);
+          assert.equal(mockLs.convs.get('pin-001').annotations.pinned, false);
+
+          // 2. Round #2 passing redundant anchor + old relay prefix -> cleanly normalized with no nesting
+          const r2 = JSON.parse((await mcp.call('tools/call', {
+            name: 'create_handoff_conversation',
+            arguments: {
+              title: '⚔️ Alpha 队长 (alpha) · 接力#1：阶段二推进',
+              sourceConversationId: r1.conversationId,
+              startMode: 'continue',
+              summaryMarkdown: makeSummary(),
+            },
+          })).result.content[0].text);
+          assert.equal(r2.title, '⚔️ Alpha 队长 (alpha) · 接力#2：阶段二推进');
+          const create2 = mockLs.calls.find((c) => c.method === 'CreateConversation' && c.body.title === r2.title);
+          assert.match(create2.body.prompt[0].text, /PartyFollow\(focus_leader\)/);
+
+          // 3. Round #3 with resetChain: true -> anchorTitle & full roleCharter SURVIVE
+          const r3 = JSON.parse((await mcp.call('tools/call', {
+            name: 'create_handoff_conversation',
+            arguments: {
+              title: '新阶段打宝',
+              sourceConversationId: r2.conversationId,
+              resetChain: true,
+              startMode: 'continue',
+              summaryMarkdown: makeSummary(),
+            },
+          })).result.content[0].text);
+          assert.equal(r3.relayRound, 1);
+          assert.equal(r3.title, '⚔️ Alpha 队长 (alpha) · 接力#1：新阶段打宝');
+          assert.equal(r3.anchorTitle, '⚔️ Alpha 队长 (alpha)');
+          assert.equal(r3.hasRoleCharter, true);
+          const create3 = mockLs.calls.find((c) => c.method === 'CreateConversation' && c.body.title === r3.title);
+          assert.match(create3.body.prompt[0].text, /PartyFollow\(focus_leader\)/);
+
+          // 4. Reopen pin-001 restores pinned: true & archived: false
+          await mcp.call('tools/call', {
+            name: 'handoff_configure',
+            arguments: { reopenConversationId: 'pin-001' },
+          });
+          assert.equal(mockLs.convs.get('pin-001').annotations.archived, false);
+          assert.equal(mockLs.convs.get('pin-001').annotations.pinned, true);
+
+          // 5. Unpinned role-bound conversation still captures lossless roleCharter
+          const rRole = JSON.parse((await mcp.call('tools/call', {
+            name: 'create_handoff_conversation',
+            arguments: {
+              title: 'Role Task',
+              sourceConversationId: 'role-002',
+              startMode: 'continue',
+              summaryMarkdown: makeSummary(),
+            },
+          })).result.content[0].text);
+          assert.equal(rRole.title, '接力#1：Role Task');
+          assert.equal(rRole.hasRoleCharter, true);
+
+          // 6. Unpinned normal conversation keeps default title and hasRoleCharter: false
+          const rNorm = JSON.parse((await mcp.call('tools/call', {
+            name: 'create_handoff_conversation',
+            arguments: {
+              title: 'Normal Followup',
+              sourceConversationId: 'normal-003',
+              startMode: 'continue',
+              summaryMarkdown: makeSummary(),
+            },
+          })).result.content[0].text);
+          assert.equal(rNorm.title, '接力#1：Normal Followup');
+          assert.equal(rNorm.hasRoleCharter, false);
+        } finally {
+          await mcp.close();
+        }
       });
     } finally {
       await mockLs.close();

@@ -50,10 +50,14 @@ function buildLockedMessage(conversationId, target) {
 }
 
 /** 仅在新跨越危险阶梯线（如 80%/88%/93%）时注入极简自包含提示，避免长文本与多轮读 schema */
-function buildCriticalMessage({ conversationId, decision, config, cwd, rootGoal, pinnedConstraints }) {
+function buildCriticalMessage({ conversationId, decision, config, cwd, rootGoal, pinnedConstraints, anchorTitle, roleCharter }) {
   const cwdArg = cwd ? `, "cwd": "${cwd}"` : '';
   const anchorLines = [];
-  if (rootGoal) anchorLines.push(`锚定原始目标（勿被子任务覆盖）：${truncateSmartMarkdown(rootGoal, 200)}`);
+  if (anchorTitle) anchorLines.push(`固定身份标题（交接后自动保留，title 仅填本阶段简短进展即可）：${anchorTitle}`);
+  if (roleCharter) anchorLines.push(`永久角色宪章（服务端已锁定完整原文跨轮透传，第 5 节仍须保留核心角色与通道红线）：${truncateSmartMarkdown(roleCharter, 360)}`);
+  if (rootGoal && (!roleCharter || !roleCharter.includes(rootGoal.slice(0, 60)))) {
+    anchorLines.push(`锚定原始目标（勿被子任务覆盖）：${truncateSmartMarkdown(rootGoal, 200)}`);
+  }
   if (Array.isArray(pinnedConstraints) && pinnedConstraints.length > 0) {
     const compactConstraints = pinnedConstraints
       .slice(0, 6)
@@ -299,6 +303,8 @@ async function main() {
       cwd,
       rootGoal: anchoredGoal,
       pinnedConstraints: lineage.pinnedConstraints,
+      anchorTitle: lineage.anchorTitle,
+      roleCharter: lineage.roleCharter,
     }),
     critBadge
   );

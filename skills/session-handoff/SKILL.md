@@ -4,7 +4,7 @@ description: >-
   当长会话触发上下文占用或主会话步数阈值（Stop 收口自动接力或 PreInvocation 跨越危险线），或用户要求“整理当前工作交接并开新对话 / handoff / 阶段接力”时使用。默认 auto 模式下在任务收尾空闲时自动归档、继承模型与分组并开启同项目新对话；ask 模式下通过单独 ask_question 取得确认。
 ---
 
-# Session Handoff v2.4.3（稳定空闲延迟归档、排队指令自动转交、Orchestrator 继承、防掉出项目强校验与极简待命卡片 SOP）
+# Session Handoff v2.4.4（永久身份标题与角色宪章、稳定空闲延迟归档、排队指令自动转交、Orchestrator 继承与极简待命卡片 SOP）
 
 ## 1. 核心原则
 
@@ -14,6 +14,7 @@ description: >-
   - **危险阶梯线 `[80, 88, 93]%` + 后台任务护栏 + 轮内节拍**：`PreInvocation` 经 `scripts/handoff-preinv-fast.sh` 在首步与轮内每 5 次调用检查危险阶梯线（跳过 80% 无关轮内冷启动），无论 `auto_critical` 还是 `ask` 分支均注入**自包含** `call_mcp_tool` 完整参数（无需再读 `SKILL.md` 或 schema）。**后台任务护栏**：若仍有运行中的后台命令或子代理，未达高危档（`<88%`）时先等回调收齐结果再交接；若已 `≥88%` 须立即逃生，先 `manage_task(kill)` 终止会与新窗同目录冲突的构建/测试任务再交接。
   - **连续自动轮数与人工介入归零**：`maxAutoRelayRounds`（默认 `12`，范围 `1..50`）仅统计连续自动触发（`auto_soft`/`auto_critical`）的 `continue` 轮次；`standby` 收口及 `manual`/`ask` 人工介入确认均归零；`PreInvocation` 严格仅在 `thresholdReached === true` 且达轮数上限时才显示保护上限徽章，绝不在新窗 0 步误报 `min_relay_interval_not_met`。
   - **`"ask"` 模式**：仅在无待办业务问题时单独发起 1 次只含交接问题的 `ask_question`；未经确认严禁调用 `create_handoff_conversation`。
+- **永久身份标题与多行无损角色宪章（v2.4.4）**：置顶会话自动固化 `anchorTitle`，后续接力标题格式固定为 `<anchorTitle> · 接力#N：<阶段主题>`（不覆写、不重复嵌套）；置顶或命中角色/通道约束模式的根会话自动以 `2400` 字多行无损保存 `roleCharter`，在归档与新窗首屏顶部渲染独立 `## 固定身份与代理宪章` 段（优先级高于阶段任务，且 `resetChain: true` 绝不清空）；原置顶窗在稳定空闲延迟归档时自动 `pinned: false` 避免侧栏残留重复置顶（`reopenConversationId` 自动恢复 `pinned: true`）。
 - **原对话硬锁、延迟空闲归档与排队指令自动转交（v2.4.3）**：`create_handoff_conversation` 成功后立即启用 `PreToolUse` 硬锁（仅放行纯只读工具、「仅含 `reopenConversationId`」的解锁调用、向接力链终点/直接目标的 `send_message` 与 Orchestrator 的 `enter_plan_mode`，不含 `prune_handoffs` 与 `exit_plan_mode`），同步仅打 `[已交接] ` 前缀与 `handed-off` 标签；`autoArchiveSource: true` 改为后台轮询直至原窗连续 3 次处于 `RUN_STATE_IDLE` 后再归档，避免交接回合被取消。若原窗在硬锁后收到交接前排队或用户补充的指令，`PreInvocation` 会指示模型立即调用 `send_message` 将原文（含 `@[Quote]` 上下文）无损转交至接力链最新会话；用户明确要求「在原对话继续 / 解锁」时调用 `handoff_configure({ reopenConversationId })`，服务端立即取消待归档定时器、取消归档、恢复标题/标签并附带短暂静默缓冲防同轮回锁。
 - **防目标泛化、语义去重红线与高保真无损选项（v2.4.1 强化）**：
   - **1 MB 客观目标锚点 + `@[Quote]` 清洗**：`Stop` 与 `create_handoff_conversation` 预筛扫描真实 `transcript.jsonl` 尾部 `1 MB`，提取首条非交接用户原话（`originRequest`）与近期 4 条修正指令（`recentUserDirectives`，单条 260 字，自动解析引用文本并过滤裸 `@[Quote]`），脱敏后附入锚定区。

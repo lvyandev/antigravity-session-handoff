@@ -19,6 +19,8 @@ import {
   evaluateHandoffDecision,
   evaluateSummaryQuality,
   extractActiveWorktreeDirs,
+  extractAnchorTitleFromTitle,
+  extractCharterConstraints,
   extractLastAssistantOptionsTailFromTranscript,
   extractPinnedConstraintsFromSummary,
   extractRootGoalFromSummary,
@@ -28,6 +30,8 @@ import {
   HANDED_OFF_TITLE_PREFIX,
   loadChains,
   loadConfig,
+  looksLikeRoleCharter,
+  MAX_ROLE_CHARTER_CHARS,
   MAX_ROOT_GOAL_CHARS,
   mergePinnedConstraints,
   parseHandoffHeader,
@@ -46,6 +50,7 @@ import {
   stripHandedOffPrefix,
   stripRelayPrefix,
   syncHandoffToCloud,
+  truncateMultilineMarkdown,
   truncateSmartMarkdown,
   writePendingState,
 } from '../lib/common.mjs';
@@ -135,13 +140,15 @@ function scheduleDeferredSourceArchive(sourceConversationId, env = process.env) 
       }
       if (state.consecutiveIdle >= idleRequired) {
         const latestCfg = loadConfig(env);
-        if (!latestCfg.handedOff?.[convId]?.newConversationId || state.cancelled) {
+        const entry = latestCfg.handedOff?.[convId];
+        if (!entry?.newConversationId || state.cancelled) {
           cleanup();
           return;
         }
+        const archPatch = entry.originalPinned === true ? { archived: true, pinned: false } : { archived: true };
         await callConversationService('UpdateConversation', {
           conversationId: convId,
-          annotations: { archived: true },
+          annotations: archPatch,
         });
         cleanup();
         return;
@@ -422,6 +429,14 @@ const TOOLS = [
           type: 'string',
           description: 'Optional chain-level anchored goal persisted in chains.json across all relay rounds (auto-extracted from Section 1 on round #1 if omitted).',
         },
+        anchorTitle: {
+          type: 'string',
+          description: 'Optional permanent identity prefix preserved across all relay rounds (auto-derived from pinned source conversations or existing chain).',
+        },
+        roleCharter: {
+          type: 'string',
+          description: 'Optional permanent multiline role charter/persona instructions preserved verbatim across all relay rounds and resetChain (auto-captured from pinned or role-bound root conversations).',
+        },
         pinnedConstraints: {
           type: 'array',
           items: { type: 'string' },
@@ -613,10 +628,33 @@ function formatEnvSnapshotSection(git, artifacts, worktreeSnapshots = []) {
   return ['## 环境快照（自动附带）', ...lines].join('\n');
 }
 
-function formatAnchoredGoalSection(rootGoal, pinnedConstraints, prevArchivePath, originRequest = '', recentDirectives = []) {
+function formatRoleCharterSection(anchorTitle, roleCharter) {
+  if (!anchorTitle && !roleCharter) return '';
+  const lines = ['## 固定身份与代理宪章（跨轮永久锁定，最高优先级）'];
+  if (anchorTitle) {
+    lines.push(`- **固定身份标题**: \`${anchorTitle}\`（常驻身份会话，跨所有接力轮次永久保留）`);
+  }
+  if (roleCharter) {
+    lines.push(
+      '> 以下为本会话原始身份设定与硬红线，**跨所有接力轮次永久生效且优先级高于任何阶段任务**；严禁在后续接力中删减、概括替代或违背（若末尾包含初始建窗的一次性“仅回复待命不调工具”确认句，仅首轮初始化生效，接力后正常按当前任务执行）：',
+      '',
+      roleCharter
+    );
+  }
+  return lines.join('\n');
+}
+
+function formatAnchoredGoalSection(rootGoal, pinnedConstraints, prevArchivePath, originRequest = '', recentDirectives = [], roleCharter = '') {
   const lines = [];
-  if (rootGoal) lines.push(`- **原始目标**: ${rootGoal}`);
-  if (originRequest && originRequest !== rootGoal) {
+  const coveredByCharter = (txt) => {
+    if (!roleCharter || !txt) return false;
+    const normCharter = roleCharter.replace(/\s+/g, ' ').trim();
+    const normTxt = String(txt).replace(/\s+/g, ' ').trim();
+    const probe = normTxt.slice(0, Math.min(60, normTxt.length));
+    return probe.length >= 16 && normCharter.includes(probe);
+  };
+  if (rootGoal && !coveredByCharter(rootGoal)) lines.push(`- **原始目标**: ${rootGoal}`);
+  if (originRequest && originRequest !== rootGoal && !coveredByCharter(originRequest)) {
     lines.push(`- **首轮用户原话摘录**: ${originRequest}`);
   }
   if (Array.isArray(recentDirectives) && recentDirectives.length > 0) {
@@ -727,6 +765,14 @@ async function createHandoffLocked({
 
   const resetChain = args.resetChain === true;
   const rawLineage = resolveRelayLineage(sourceConversationId, sourceTitle, effConfig);
+  const isPinnedSource = Boolean(sourceAnnotations?.pinned === true || rawLineage.pinned === true);
+  const explicitAnchorTitle = stripHandedOffPrefix(String(args.anchorTitle || '').trim());
+  const anchorTitle =
+    explicitAnchorTitle ||
+    rawLineage.anchorTitle ||
+    extractAnchorTitleFromTitle(sourceTitle) ||
+    (isPinnedSource ? stripRelayPrefix(stripHandedOffPrefix(sourceTitle)) : '');
+
   const lineage = resetChain
     ? {
         sourceRelayRound: 0,
@@ -738,6 +784,9 @@ async function createHandoffLocked({
         prevArchivePath: '',
         resolvedModel: rawLineage.resolvedModel || '',
         projectId: rawLineage.projectId || '',
+        anchorTitle: anchorTitle || rawLineage.anchorTitle || '',
+        roleCharter: rawLineage.roleCharter || '',
+        pinned: isPinnedSource,
       }
     : rawLineage;
   const relayRound = lineage.sourceRelayRound + 1;
@@ -747,7 +796,7 @@ async function createHandoffLocked({
     startMode === 'standby' || !isAutoTrigger
       ? 0
       : (resetChain ? 1 : lineage.consecutiveAutoRounds + 1);
-  const title = formatRelayTitle(rawTitle, relayRound);
+  const title = formatRelayTitle(rawTitle, relayRound, anchorTitle);
 
   // 自动软交接防线：仅累计连续无人值守 continue 轮数；standby 收口会归零，resetChain 显式开新阶段
   if (
@@ -800,11 +849,26 @@ async function createHandoffLocked({
   const missingSections = quality.missingSections.length > 0 ? quality.missingSections : detectMissingSections(summaryMarkdown);
 
   // 客观目标锚点：从真实 transcript.jsonl 提取首轮用户原话与近期修正指令（防高上下文回忆泛化）
-  const srcGoalCtx = sourceConversationId ? extractUserGoalContextFromTranscript('', sourceConversationId) : { originRequest: '', recentUserDirectives: [] };
-  const rootOriginRequest =
+  const srcGoalCtx = sourceConversationId
+    ? extractUserGoalContextFromTranscript('', sourceConversationId)
+    : { originRequest: '', originRequestFull: '', recentUserDirectives: [] };
+  const rootGoalCtx =
     rootConversationId && rootConversationId !== sourceConversationId
-      ? extractUserGoalContextFromTranscript('', rootConversationId).originRequest
-      : srcGoalCtx.originRequest;
+      ? extractUserGoalContextFromTranscript('', rootConversationId)
+      : srcGoalCtx;
+  const rootOriginRequest = rootGoalCtx.originRequest || srcGoalCtx.originRequest || '';
+  const rootOriginFull = rootGoalCtx.originRequestFull || srcGoalCtx.originRequestFull || '';
+
+  // 永久身份宪章：显式 override > 链上已有（resetChain 亦永久保留） > 置顶或角色绑定根会话首条多行原文（2400字无损）
+  const explicitCharter = String(args.roleCharter || '').trim();
+  const rawRoleCharter =
+    explicitCharter ||
+    rawLineage.roleCharter ||
+    ((isPinnedSource || looksLikeRoleCharter(rootOriginFull)) && rootOriginFull ? rootOriginFull : '');
+  const roleCharter = rawRoleCharter
+    ? truncateMultilineMarkdown(rawRoleCharter, MAX_ROLE_CHARTER_CHARS)
+    : '';
+  const charterConstraints = roleCharter ? extractCharterConstraints(roleCharter, 6) : [];
 
   // 链级锚定目标：显式 override > 链上已有 > 根会话原话（防第 1 轮遗漏） > 第 1 节目标行（已过滤阶段行且优雅截断）
   const explicitGoal = String(args.rootGoal || '').trim();
@@ -814,20 +878,23 @@ async function createHandoffLocked({
       truncateSmartMarkdown(rootOriginRequest, MAX_ROOT_GOAL_CHARS) ||
       extractRootGoalFromSummary(summaryMarkdown);
 
-  // 自动合并（新约束优先）：显式传参 > 本轮第 5 节高信号红线 > 链上既有约束（上限 16）
+  // 自动合并（显式传参 > 宪章硬红线 > 本轮第 5 节高信号红线 > 链上既有约束，上限 16）
   const autoConstraints = extractPinnedConstraintsFromSummary(summaryMarkdown, 10);
   const pinnedConstraints = mergeConstraints(
     args.pinnedConstraints,
+    charterConstraints,
     autoConstraints,
     lineage.pinnedConstraints
   );
   const prevArchivePath = lineage.prevArchivePath || '';
+  const roleCharterSection = formatRoleCharterSection(anchorTitle, roleCharter);
   const anchoredSection = formatAnchoredGoalSection(
     rootGoal,
     pinnedConstraints,
     prevArchivePath,
     rootOriginRequest,
-    srcGoalCtx.recentUserDirectives
+    srcGoalCtx.recentUserDirectives,
+    roleCharter
   );
   // 仅在 standby 模式附加来源最后一条实质回复的尾部选项/提示原文兜底（continue 模式不附旧回复以免毒化执行）
   const lastOptionsTail =
@@ -896,6 +963,7 @@ async function createHandoffLocked({
       '',
       summaryMarkdown,
       ...(optionsFallbackSection ? ['', optionsFallbackSection] : []),
+      ...(roleCharterSection ? ['', roleCharterSection] : []),
       ...(anchoredSection ? ['', anchoredSection] : []),
       ...(envSection ? ['', envSection] : []),
       '',
@@ -909,6 +977,9 @@ async function createHandoffLocked({
   }
   promptLines.push(`- **接力轮数**: #${relayRound}`);
   promptLines.push(`- **本地交接归档**: \`${archivePath}\``);
+  if (roleCharterSection) {
+    promptLines.push('', roleCharterSection);
+  }
   if (anchoredSection) {
     promptLines.push('', anchoredSection);
   }
@@ -1003,6 +1074,9 @@ async function createHandoffLocked({
       relayRound,
       consecutiveAutoRounds: nextConsecutiveAutoRounds,
       title,
+      ...(anchorTitle ? { anchorTitle } : {}),
+      ...(roleCharter ? { roleCharter } : {}),
+      ...(isPinnedSource ? { pinned: true } : {}),
       archivePath,
       prevArchivePath,
       rootGoal,
@@ -1030,6 +1104,7 @@ async function createHandoffLocked({
             rootConversationId: effectiveRoot,
             startMode,
             archivePath,
+            ...(sourceAnnotations?.pinned === true ? { originalPinned: true } : {}),
             at: new Date().toISOString(),
           },
         },
@@ -1163,6 +1238,8 @@ async function createHandoffLocked({
   return {
     conversationId: newConversationId,
     title,
+    ...(anchorTitle ? { anchorTitle } : {}),
+    hasRoleCharter: Boolean(roleCharter),
     relayRound,
     consecutiveAutoRounds: nextConsecutiveAutoRounds,
     rootConversationId: effectiveRoot,
@@ -1225,6 +1302,7 @@ async function handleToolCall(name, rawArgs) {
           title: resp?.annotations?.title || resp?.state?.summary || '',
           runState: resp?.state?.runState || '',
           archived: Boolean(resp?.annotations?.archived),
+          pinned: Boolean(resp?.annotations?.pinned),
         };
       } catch (err) {
         lsError = err instanceof Error ? err.message : String(err);
@@ -1259,7 +1337,16 @@ async function handleToolCall(name, rawArgs) {
       consecutiveAutoRounds: lineage.consecutiveAutoRounds,
       phase: 'status',
     });
-    const goalCtx = convId ? extractUserGoalContextFromTranscript('', lineage.rootConversationId || convId) : { originRequest: '' };
+    const goalCtx = convId
+      ? extractUserGoalContextFromTranscript('', lineage.rootConversationId || convId)
+      : { originRequest: '', originRequestFull: '' };
+    const effectiveAnchorTitle =
+      lineage.anchorTitle ||
+      extractAnchorTitleFromTitle(conversation?.title || metrics.title || '') ||
+      (conversation?.pinned ? stripRelayPrefix(stripHandedOffPrefix(conversation?.title || metrics.title || '')) : '');
+    const effectiveRoleCharter =
+      lineage.roleCharter ||
+      ((conversation?.pinned || looksLikeRoleCharter(goalCtx.originRequestFull)) ? goalCtx.originRequestFull : '');
 
     return {
       conversationId: convId || null,
@@ -1276,6 +1363,11 @@ async function handleToolCall(name, rawArgs) {
       relayRound: lineage.sourceRelayRound,
       consecutiveAutoRounds: lineage.consecutiveAutoRounds,
       rootConversationId: lineage.rootConversationId || null,
+      anchorTitle: effectiveAnchorTitle || null,
+      hasRoleCharter: Boolean(effectiveRoleCharter),
+      roleCharterPreview: effectiveRoleCharter
+        ? truncateMultilineMarkdown(effectiveRoleCharter, 600)
+        : null,
       rootGoal: lineage.rootGoal || null,
       originRequestPreview: goalCtx.originRequest || null,
       pinnedConstraints: lineage.pinnedConstraints || [],
@@ -1414,6 +1506,7 @@ async function handleToolCall(name, rawArgs) {
 
     const reopenId = String(args.reopenConversationId || '').trim();
     if (reopenId) {
+      const wasPinned = Boolean(current.handedOff?.[reopenId]?.originalPinned);
       cancelDeferredSourceArchive(reopenId);
       patch.handedOff = { [reopenId]: null };
       // 解锁防回锁：若未显式同时指定 snooze，自动附加短暂静默缓冲避免 Stop 同轮立刻再次锁死
@@ -1448,6 +1541,9 @@ async function handleToolCall(name, rawArgs) {
         }
         if (srcConv?.annotations?.archived === true) {
           annPatch.archived = false;
+        }
+        if (wasPinned && srcConv?.annotations?.pinned !== true) {
+          annPatch.pinned = true;
         }
         if (Object.keys(annPatch).length > 0) {
           await callConversationService('UpdateConversation', {
