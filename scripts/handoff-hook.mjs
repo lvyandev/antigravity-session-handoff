@@ -49,7 +49,7 @@ function buildLockedMessage(conversationId, target) {
   ].join('\n');
 }
 
-/** 仅在新跨越危险阶梯线（如 80%/88%/93%）时注入极简自包含提示，避免长文本与多轮读 schema */
+/** 仅在新跨越危险阶梯线（如 55%/70%/85%）时注入极简自包含提示，避免长文本与多轮读 schema */
 function buildCriticalMessage({ conversationId, decision, config, cwd, rootGoal, pinnedConstraints, anchorTitle, roleCharter }) {
   const cwdArg = cwd ? `, "cwd": "${cwd}"` : '';
   const anchorLines = [];
@@ -66,7 +66,7 @@ function buildCriticalMessage({ conversationId, decision, config, cwd, rootGoal,
   }
   const highTier = Array.isArray(config?.criticalContextTiers) && config.criticalContextTiers.length > 1
     ? config.criticalContextTiers[1]
-    : 88;
+    : 70;
   const bgGuardLine =
     `后台任务护栏：若仍有运行中的后台命令或子代理，未达高危档（<${highTier}%）时务必先等全部后台回调收齐结果后再交接（避免旧窗锁后丢结果、新窗同目录撞锁重跑）；若已 ≥${highTier}% 须立即逃生，先 manage_task(kill) 终止会与新窗写盘冲突的构建/测试任务再交接。若本轮刚收到用户补充或插队指令，务必将其原文要求完整写入第 1/4/6 节。`;
   const selfContainedToolCall =

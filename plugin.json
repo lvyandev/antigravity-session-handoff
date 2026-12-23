@@ -1,7 +1,7 @@
 {
   "name": "session-handoff",
   "displayName": "Session Handoff",
-  "version": "2.4.4",
+  "version": "2.4.5",
   "description": "永久保留置顶/角色绑定会话的固定身份标题与多行无损角色宪章（跨轮及 resetChain 不丢失、归档自动取消旧置顶），直读 usage-monitor 主会话 SQLite 与 Antigravity 原生 conversations/*.db 精确继承 Orchestrator 编排器模型、强校验 sourceConversationId、稳定空闲延迟归档、锁定会话自动原样转交排队指令、极简保选项 standby 首屏卡片与软阈值免开空窗。",
   "author": {
     "name": "lvyandev",

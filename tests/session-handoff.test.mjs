@@ -280,16 +280,21 @@ describe('session-handoff v2 config & locking', () => {
   it('defaults to auto mode, inherit model, stepped critical tiers, and sorts trims by timestamp', () => {
     assert.equal(DEFAULT_CONFIG.handoffMode, 'auto');
     assert.equal(DEFAULT_CONFIG.defaultModel, 'inherit');
-    assert.deepEqual([...DEFAULT_CONFIG.criticalContextTiers], [80, 88, 93]);
+    assert.equal(DEFAULT_CONFIG.contextPctThreshold, 45);
+    assert.deepEqual([...DEFAULT_CONFIG.criticalContextTiers], [55, 70, 85]);
+    assert.equal(DEFAULT_CONFIG.criticalContextPct, 55);
     assert.equal(DEFAULT_CONFIG.costTriggerEnabled, false);
     assert.equal(DEFAULT_CONFIG.minRelayIntervalSteps, 3);
     assert.equal(DEFAULT_CONFIG.autoArchiveSource, true);
     assert.equal(DEFAULT_CONFIG.autoStandbyOnSoftStop, false);
 
     // Legacy criticalContextPct override keeps higher default tiers
-    const legacy = normalizeConfig({ criticalContextPct: 85 });
-    assert.equal(legacy.criticalContextPct, 85);
-    assert.deepEqual(legacy.criticalContextTiers, [85, 88, 93]);
+    const legacy = normalizeConfig({ criticalContextPct: 60 });
+    assert.equal(legacy.criticalContextPct, 60);
+    assert.deepEqual(legacy.criticalContextTiers, [60, 70, 85]);
+    const legacyHigh = normalizeConfig({ criticalContextPct: 85 });
+    assert.equal(legacyHigh.criticalContextPct, 85);
+    assert.deepEqual(legacyHigh.criticalContextTiers, [85]);
 
     // Timestamp-based trim keeps newest 100 even when inserted first
     const snoozed = {};
@@ -594,7 +599,7 @@ describe('Hook scripts end-to-end', () => {
           { id: 'c-sub', stepCount: 90, updatedAtMs: now, meta: { parentConversationId: 'c-soft', rawStepCount: 180 } },
         ],
         [
-          { cascadeId: 'c-soft', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+          { cascadeId: 'c-soft', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 250000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
           { cascadeId: 'c-crit', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 410000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
           { cascadeId: 'c-sub', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 460000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
         ]
@@ -602,7 +607,7 @@ describe('Hook scripts end-to-end', () => {
 
       const softRes = runHook(PRE_HOOK, { conversationId: 'c-soft', invocationNum: 0, modelName: 'Gemini Helium (XHigh)' }, env);
       assert.equal(softRes.injectSteps[0].systemMessage.systemMessage, '');
-      assert.match(softRes.injectSteps[0].systemMessage.metadata.user_markdown, /60\.0%/);
+      assert.match(softRes.injectSteps[0].systemMessage.metadata.user_markdown, /50\.0%/);
       assert.match(softRes.injectSteps[0].systemMessage.metadata.user_markdown, /收口不自动开空窗/);
       assert.deepEqual(runHook(PRE_HOOK, { conversationId: 'c-soft', invocationNum: 0 }, env), {});
       assert.equal(readPendingState('c-soft', env).lastSeenModelName, 'Gemini Helium (XHigh)');
@@ -630,7 +635,7 @@ describe('Hook scripts end-to-end', () => {
           { id: 's-sub', stepCount: 50, updatedAtMs: now, meta: { parentConversationId: 's-1', rawStepCount: 100 } },
         ],
         [
-          { cascadeId: 's-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+          { cascadeId: 's-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 250000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
           { cascadeId: 's-sub', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 450000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
         ]
       );
@@ -803,16 +808,16 @@ describe('Hook scripts end-to-end', () => {
           { id: 't-1', stepCount: 30, updatedAtMs: now, meta: { rawStepCount: 60 } },
         ],
         [
-          // 50% approaching threshold (55% - 10% = 45%)
-          { cascadeId: 'b-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 250000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
-          // 60% triggers soft stop unless transcript ends with pending decision
-          { cascadeId: 't-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+          // 42% approaching threshold (max(40, 45 - 10) = 40%)
+          { cascadeId: 'b-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 210000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+          // 50% triggers soft stop unless transcript ends with pending decision
+          { cascadeId: 't-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 250000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
         ]
       );
 
       const badge1 = runHook(PRE_HOOK, { conversationId: 'b-1', invocationNum: 0 }, env);
       assert.equal(badge1.injectSteps[0].systemMessage.systemMessage, '');
-      assert.match(badge1.injectSteps[0].systemMessage.metadata.user_markdown, /50\.0%/);
+      assert.match(badge1.injectSteps[0].systemMessage.metadata.user_markdown, /42\.0%/);
       // Deduped on next turn
       assert.deepEqual(runHook(PRE_HOOK, { conversationId: 'b-1', invocationNum: 0 }, env), {});
 
@@ -862,7 +867,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
         createSampleLedger(
           dbPath,
           [{ id: 'src-1', stepCount: 30, updatedAtMs: now, meta: { rawStepCount: 70 } }],
-          [{ cascadeId: 'src-1', pos: 0, acc: [1, now, 44, 'MODEL_HELIUM', 'gemini-4-helium', 'GOOGLE', 'Gemini Helium (XHigh)', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } }]
+          [{ cascadeId: 'src-1', pos: 0, acc: [1, now, 44, 'MODEL_HELIUM', 'gemini-4-helium', 'GOOGLE', 'Gemini Helium (XHigh)', 'u', 1, 250000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } }]
         );
         mockLs.convs.set('src-1', {
           id: 'src-1',
@@ -906,7 +911,7 @@ describe('MCP server end-to-end with mock ConversationService', () => {
           mcpEnv
         );
 
-        assert.equal(responses[0].result.serverInfo.version, '2.4.4');
+        assert.equal(responses[0].result.serverInfo.version, '2.4.5');
         const status = JSON.parse(responses[1].result.content[0].text);
         assert.equal(status.thresholdReached, true);
         assert.equal(status.decision.triggerKind, 'auto_soft');
@@ -1162,6 +1167,7 @@ describe('v2.2 transcript grounding, rootGoal truncation, quality gate, projectO
     withTempEnv(({ dbPath, env }) => {
       const cfg = saveConfig({
         contextPctThreshold: 55,
+        criticalContextTiers: [80, 88, 93],
         projectOverrides: {
           'proj-explicit': { contextPctThreshold: 70 },
           '/tmp/work/big-repo': { contextPctThreshold: 65, handoffMode: 'ask' },
@@ -1332,7 +1338,7 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
         [
           { cascadeId: 'fresh-r1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 50000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
           { cascadeId: 'capped-low', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 50000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
-          { cascadeId: 'capped-hi', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
+          { cascadeId: 'capped-hi', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 250000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } },
         ]
       );
 
@@ -1349,7 +1355,7 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
       assert.deepEqual(runHook(PRE_HOOK, { conversationId: 'capped-low', invocationNum: 0 }, env), {});
       assert.equal(readPendingState('capped-low', env).lastBadgeKey, undefined);
 
-      // Capped window AT soft threshold (60%) emits static deduped badge key ONCE
+      // Capped window AT soft threshold (50%) emits static deduped badge key ONCE
       const b1 = runHook(PRE_HOOK, { conversationId: 'capped-hi', invocationNum: 0 }, env);
       assert.match(b1.injectSteps[0].systemMessage.metadata.user_markdown, /连续自动接力已达上限/);
       assert.equal(readPendingState('capped-hi', env).lastBadgeKey, 'blocked:max_auto_relay_rounds');
@@ -1534,7 +1540,7 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
       createSampleLedger(
         dbPath,
         [{ id: 'def-1', stepCount: 30, updatedAtMs: now, meta: { rawStepCount: 60 } }],
-        [{ cascadeId: 'def-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 300000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } }]
+        [{ cascadeId: 'def-1', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 250000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } }]
       );
       saveConfig({ autoStandbyOnSoftStop: true }, env);
       const decFile = join(dir, 'dec-0.jsonl');
@@ -2539,6 +2545,92 @@ describe('v2.3 fast preinv, anti-false-badge, consecutive rounds, resetChain, qu
         } finally {
           await mcp.close();
         }
+      });
+    } finally {
+      await mockLs.close();
+    }
+  });
+
+  it('v2.4.5 lowers critical tier floor to 35, defaults to [55, 70, 85] & 45% soft, supports 45% projectOverride, and warns against archive re-read', async () => {
+    assert.equal(DEFAULT_CONFIG.contextPctThreshold, 45);
+    assert.equal(DEFAULT_CONFIG.criticalContextPct, 55);
+    assert.deepEqual([...DEFAULT_CONFIG.criticalContextTiers], [55, 70, 85]);
+
+    const overrideTiers = normalizeConfig({ criticalContextTiers: [45, 60, 75] });
+    assert.equal(overrideTiers.criticalContextPct, 45);
+    assert.deepEqual(overrideTiers.criticalContextTiers, [45, 60, 75]);
+
+    const clampedLow = normalizeConfig({ criticalContextTiers: [20, 50] });
+    assert.equal(clampedLow.criticalContextPct, 35);
+    assert.deepEqual(clampedLow.criticalContextTiers, [35, 50]);
+
+    const baseCfg = normalizeConfig({
+      handoffMode: 'auto',
+      projectOverrides: {
+        'field-steward': {
+          contextPctThreshold: 20,
+          stepCountThreshold: 50,
+          criticalContextTiers: [45, 60, 75],
+        },
+      },
+    });
+    const eff = resolveEffectiveConfig(baseCfg, { cwd: '/Users/lvyan/field-steward' });
+    assert.deepEqual(eff.config.criticalContextTiers, [45, 60, 75]);
+    assert.equal(eff.config.criticalContextPct, 45);
+    const dec = evaluateHandoffDecision({
+      config: eff.config,
+      metrics: { matched: true, usedPct: 46, mainStepCount: 30 },
+      state: {},
+      phase: 'pre',
+    });
+    assert.equal(dec.shouldTrigger, true);
+    assert.equal(dec.triggerKind, 'auto_critical');
+    assert.equal(dec.crossedCriticalTier, 45);
+
+    const mockLs = await startMockLs();
+    try {
+      await withTempEnv(async ({ dbPath, env }) => {
+        const now = Date.now();
+        createSampleLedger(
+          dbPath,
+          [{ id: 'anti-reread', stepCount: 20, updatedAtMs: now, meta: { rawStepCount: 40 } }],
+          [{ cascadeId: 'anti-reread', pos: 0, acc: [1, now, 44, 'M1', 'm1', 'G', 'Model 1', 'u', 1, 280000, 0, 0, 0, 0], det: { reportedContextLimitTokens: 500000 } }]
+        );
+        mockLs.convs.set('anti-reread', {
+          id: 'anti-reread',
+          metadata: { projectId: 'proj-reread', tags: [] },
+          annotations: { title: 'Anti Reread' },
+          state: { runState: 'RUN_STATE_IDLE' },
+        });
+        const mcpEnv = {
+          ...env,
+          ANTIGRAVITY_LS_ADDRESS: mockLs.address,
+          ANTIGRAVITY_CSRF_TOKEN: mockLs.csrfToken,
+        };
+        const res = await callMcpBatch(
+          [
+            {
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: {
+                name: 'create_handoff_conversation',
+                arguments: {
+                  title: 'No Reread Test',
+                  sourceConversationId: 'anti-reread',
+                  startMode: 'continue',
+                  summaryMarkdown: makeSummary(),
+                },
+              },
+            },
+          ],
+          mcpEnv
+        );
+        const created = JSON.parse(res[0].result.content[0].text);
+        const createCall = mockLs.calls.find((c) => c.method === 'CreateConversation' && c.body.title === created.title);
+        assert.ok(createCall, 'CreateConversation should be called');
+        const promptText = createCall.body.prompt[0].text;
+        assert.match(promptText, /勿重复 read_file/);
       });
     } finally {
       await mockLs.close();

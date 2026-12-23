@@ -292,7 +292,7 @@ const TOOLS = [
         },
         contextPctThreshold: {
           type: 'number',
-          description: 'Soft main-conversation context window percentage threshold (10-95, default 55).',
+          description: 'Soft main-conversation context window percentage threshold (10-95, default 45).',
         },
         stepCountThreshold: {
           type: 'integer',
@@ -316,12 +316,12 @@ const TOOLS = [
         },
         criticalContextPct: {
           type: 'number',
-          description: 'Legacy first critical tier alias (60-98, default 80).',
+          description: 'Legacy first critical tier alias (35-98, default 55).',
         },
         criticalContextTiers: {
           type: 'array',
           items: { type: 'number' },
-          description: 'Stepped critical context percentage tiers that break cooldown at each new tier (e.g. [80, 88, 93]).',
+          description: 'Stepped critical context percentage tiers that break cooldown at each new tier (e.g. [55, 70, 85], range 35-98).',
         },
         maxAutoRelayRounds: {
           type: 'integer',
@@ -353,7 +353,7 @@ const TOOLS = [
         },
         autoStandbyOnSoftStop: {
           type: 'boolean',
-          description: 'When handoffMode is "auto", whether soft-threshold Stop (55%-79%, non-critical) should auto-open a standby conversation after a finished turn (default false to avoid idle standby tabs).',
+          description: 'When handoffMode is "auto", whether soft-threshold Stop (45%-54%, non-critical) should auto-open a standby conversation after a finished turn (default false to avoid idle standby tabs).',
         },
         snoozeConversationId: {
           type: 'string',
@@ -976,7 +976,9 @@ async function createHandoffLocked({
     );
   }
   promptLines.push(`- **接力轮数**: #${relayRound}`);
-  promptLines.push(`- **本地交接归档**: \`${archivePath}\``);
+  promptLines.push(
+    `- **本地交接归档**: \`${archivePath}\`（全文已完整内联于本消息，仅作落盘留存与引用，非查更早轮次原文勿重复 read_file）`
+  );
   if (roleCharterSection) {
     promptLines.push('', roleCharterSection);
   }
@@ -1000,7 +1002,7 @@ async function createHandoffLocked({
     );
   } else {
     promptLines.push(
-      '请基于以上交接上下文与链级锚定目标立即接续推进后续工作；开始修改前先核对上述关键文件、硬性约束与第 6 节第一步动作。'
+      '请基于以上已完整内联的交接上下文与链级锚定目标立即接续推进后续工作（勿重复 read_file 读取上述本地交接归档文件，以免浪费上下文与冷启动成本）；开始修改前先核对上述关键文件、硬性约束与第 6 节第一步动作。'
     );
   }
 

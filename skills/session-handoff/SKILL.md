@@ -4,14 +4,14 @@ description: >-
   当长会话触发上下文占用或主会话步数阈值（Stop 收口自动接力或 PreInvocation 跨越危险线），或用户要求“整理当前工作交接并开新对话 / handoff / 阶段接力”时使用。默认 auto 模式下在任务收尾空闲时自动归档、继承模型与分组并开启同项目新对话；ask 模式下通过单独 ask_question 取得确认。
 ---
 
-# Session Handoff v2.4.4（永久身份标题与角色宪章、稳定空闲延迟归档、排队指令自动转交、Orchestrator 继承与极简待命卡片 SOP）
+# Session Handoff v2.4.5（甜点阈值 `[55, 70, 85]%`、防重复读归档、永久身份标题与角色宪章、稳定空闲延迟归档、排队指令自动转交、Orchestrator 继承与极简待命卡片 SOP）
 
 ## 1. 核心原则
 
 - **默认模式 `handoffMode: "auto"`（可全局或按 `projectOverrides` 切 `"ask"` / `"off"`）**：
-  - **软阈值免开空窗（v2.4.1 默认 `autoStandbyOnSoftStop: false`）**：任务正常收口且空闲（`Stop` Hook、`NO_TOOL_CALL`、`fullyIdle === true`）且上下文处于软阈值区间（`55%..79%`、未跨 `80%` 危险线）时，**零 token 静默跳过自动新开空转 `standby` 窗**，让用户在原窗安心收工或继续追问；如需恢复软阈值自动开 `standby` 窗可设 `autoStandbyOnSoftStop: true`；跨 `80%` 危险线、显式 `ask` 模式或用户手动喊交接时正常触发。
+  - **软阈值免开空窗（默认 `autoStandbyOnSoftStop: false`）**：任务正常收口且空闲（`Stop` Hook、`NO_TOOL_CALL`、`fullyIdle === true`）且上下文处于软阈值区间（`45%..54%`、未跨 `55%` 危险线）时，**零 token 静默跳过自动新开空转 `standby` 窗**，让用户在原窗安心收工或继续追问；如需恢复软阈值自动开 `standby` 窗可设 `autoStandbyOnSoftStop: true`；跨 `55%` 危险线、显式 `ask` 模式或用户手动喊交接时正常触发。
   - **零 token 延后**：`Stop` 会先扫描真实 `transcript.jsonl` 末尾 `64 KB`（覆盖末尾 5 行中文多行待拍板短语、近 3 行非代码问号与 `RequestFeedback`），命中则直接延后并累计 `deferredCount`。
-  - **危险阶梯线 `[80, 88, 93]%` + 后台任务护栏 + 轮内节拍**：`PreInvocation` 经 `scripts/handoff-preinv-fast.sh` 在首步与轮内每 5 次调用检查危险阶梯线（跳过 80% 无关轮内冷启动），无论 `auto_critical` 还是 `ask` 分支均注入**自包含** `call_mcp_tool` 完整参数（无需再读 `SKILL.md` 或 schema）。**后台任务护栏**：若仍有运行中的后台命令或子代理，未达高危档（`<88%`）时先等回调收齐结果再交接；若已 `≥88%` 须立即逃生，先 `manage_task(kill)` 终止会与新窗同目录冲突的构建/测试任务再交接。
+  - **危险阶梯线 `[55, 70, 85]%`（可配范围 `35..98`）+ 后台任务护栏 + 轮内节拍**：`PreInvocation` 经 `scripts/handoff-preinv-fast.sh` 在首步与轮内每 5 次调用检查危险阶梯线（跳过 80% 无关轮内冷启动），无论 `auto_critical` 还是 `ask` 分支均注入**自包含** `call_mcp_tool` 完整参数（无需再读 `SKILL.md` 或 schema）。**后台任务护栏**：若仍有运行中的后台命令或子代理，未达高危档（`<70%`）时先等回调收齐结果再交接；若已 `≥70%` 须立即逃生，先 `manage_task(kill)` 终止会与新窗同目录冲突的构建/测试任务再交接。新窗首屏已完整内联交接归档正文，非查更早轮次原文勿重复 `read_file` 读取归档文件。
   - **连续自动轮数与人工介入归零**：`maxAutoRelayRounds`（默认 `12`，范围 `1..50`）仅统计连续自动触发（`auto_soft`/`auto_critical`）的 `continue` 轮次；`standby` 收口及 `manual`/`ask` 人工介入确认均归零；`PreInvocation` 严格仅在 `thresholdReached === true` 且达轮数上限时才显示保护上限徽章，绝不在新窗 0 步误报 `min_relay_interval_not_met`。
   - **`"ask"` 模式**：仅在无待办业务问题时单独发起 1 次只含交接问题的 `ask_question`；未经确认严禁调用 `create_handoff_conversation`。
 - **永久身份标题与多行无损角色宪章（v2.4.4）**：置顶会话自动固化 `anchorTitle`，后续接力标题格式固定为 `<anchorTitle> · 接力#N：<阶段主题>`（不覆写、不重复嵌套）；置顶或命中角色/通道约束模式的根会话自动以 `2400` 字多行无损保存 `roleCharter`，在归档与新窗首屏顶部渲染独立 `## 固定身份与代理宪章` 段（优先级高于阶段任务，且 `resetChain: true` 绝不清空）；原置顶窗在稳定空闲延迟归档时自动 `pinned: false` 避免侧栏残留重复置顶（`reopenConversationId` 自动恢复 `pinned: true`）。
@@ -21,7 +21,7 @@ description: >-
   - **精准尾部选项兜底（仅 `standby`）**：仅当 `startMode: "standby"` 时自动提取来源最后一条实质回复的尾部选项/建议/提示段（≤ 800 字，尾保真脱敏）附入归档与新窗 prompt；仅匹配明确选项标题、编号选项、决策问句或显式选项语义粗体项（不再误抓普通状态/运行态汇报）；`continue` 模式不附加旧回复以免毒化执行。
   - **优雅截断 `rootGoal` + `resetChain`**：`extractRootGoalFromSummary` 跳过 `当前阶段 / 状态 / 进度` 易变行，统一 `480` 字符句界收口并修补未闭合 `` ` `` / `**`；若在已有 `standby` 窗口开启全新无关任务，传 `resetChain: true` 重置链级目标与轮数。
   - **新约束优先 + 语义去重**：`pinnedConstraints` 上限 **16 条**，列表前缀清洗保护 `**加粗**` 与 `1.76` 等版本号，统一按句界截断；按「显式传参 > 本轮第 5 节 > 链上既有」顺序合并，并按规范文本、同主题标题（新覆旧）与前缀重合去重，杜绝重复堆叠与过期 worktree 僵尸约束。
-  - **分级质量闸门**：`manual` / `ask` / `auto_soft` 首轮拒绝明显空洞总结（`< 220` 字、缺核心节 `1/2/4/6` 或无具体锚点）1 次；重试或 `auto_critical`（80%+）降级放行不阻塞逃生。
+  - **分级质量闸门**：`manual` / `ask` / `auto_soft` 首轮拒绝明显空洞总结（`< 220` 字、缺核心节 `1/2/4/6` 或无具体锚点）1 次；重试或 `auto_critical`（首档危险线及以上）降级放行不阻塞逃生。
 - **区分 `startMode`（极简待命首屏）**：
   - `startMode: "standby"`：本轮任务**已阶段收口**、无自动续跑项时必传——新窗不调工具不改文件，仅输出 **6–10 行极简首屏卡片**（1–2 句现状收口 + 原样完整保留的全部待选选项/差异/推荐，无选项则 1 句说明可直接收工 + 1 行归档链接）；历史成果明细、运行态与硬红线仅留上下文内化，严禁复读给用户。
   - `startMode: "continue"`：仍有**未完任务 / 无人值守计划**需要新窗立即接续时传。
